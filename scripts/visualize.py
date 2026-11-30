@@ -956,14 +956,16 @@ def get_plot_data(  # pylint: disable=too-many-statements,too-many-locals
                 break
         if raw_data is not None:
             print("Formatting plot data")
+            # Shares raw_data's memory (4 GiB for 100000 steps of 256 walkers,
+            # and many targets are plotted at once), so neither may be
+            # modified in place.
             plot_data = pandas.DataFrame(
-                raw_data[: num_iterations // config.thin, :, :]
-                .flatten()
-                .reshape(
+                raw_data[: num_iterations // config.thin, :, :].reshape(
                     (num_iterations // config.thin) * backend.shape[0],
                     backend.shape[1],
                 ),
                 columns=SampleParams._fields,
+                copy=False,
             )
             print(f"Calculating shifted log-prob from shape {log_prob.shape}")
             sub_log_prob = log_prob[
