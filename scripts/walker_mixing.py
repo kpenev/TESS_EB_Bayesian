@@ -1,0 +1,308 @@
+"""
+Test how well walkers mix inside a group of the main chain (TEC-142).
+
+A yes/no property of the walkers' positions (e.g. which half of a split they
+are in, or whether a parameter is below some value) is modeled as a 2-state
+Markov chain, with all walkers following the same one: transitions are counted
+within each walker and summed over the walkers (Raftery & Lewis, with the
+walkers as replicates). Counting the walkers in each state instead would hide
+which walker moved.
+
+Only steps inside the group are used, in order. Those of a reversible Markov
+chain are themselves a Markov chain, whose equilibrium is the posterior
+restricted to the group, so walkers may enter and leave.
+"""
+
+from collections import namedtuple
+from functools import cache
+
+import numpy
+
+MixingResult = namedtuple("MixingResult", ["discard", "fit", "mean_steps"])
+"""
+The outcome of `find_start_discards()` for one property.
+
+Attributes:
+    discard(int or None):    The steps to discard at the start of the window,
+        None if no discard is long enough and leaves enough steps.
+
+    fit(TwoStateFit):    The fit after the discard (after the last one tried
+        if there is none).
+
+    mean_steps(float):    The mean number of steps in the group of the walkers
+        ever in it, after that same discard.
+"""
+
+
+class TwoStateFit:
+    """
+    A first-order 2-state Markov chain fitted to all walkers together.
+
+    The steps are thinned by the smallest amount at which, and at every
+    doubling of which, BIC prefers a first-order chain over a second-order
+    one. Thinning a first-order chain leaves it first-order, but when walkers
+    rarely move between consecutive steps, the test cannot see a longer
+    memory. The second-order chain has one more parameter for each of the two
+    previous states.
+
+    The move probabilities are assumed not to change with time, so the steps
+    given must be those left after any start discard. The fit is repeated for
+    each discard tried (see `find_start_discards()`).
+
+    Attributes:
+        thin(int):    The thinning used: the largest one tried if a
+            first-order chain is never preferred.
+
+        first_order(bool):    Whether a first-order chain is preferred at that
+            thinning.
+
+        move_probabilities(array):    The probability of leaving each state in
+            one (thinned) step.
+
+        num_pairs(int):    The number of (thinned) transitions fitted.
+    """
+
+    # The entry of the states array past a walker's last step.
+    no_state = 2
+
+    @staticmethod
+    def _count_triples(states):
+        """Return how often each 3 consecutive states occur in a walker."""
+
+        num_symbols = TwoStateFit.no_state + 1
+        return (
+            numpy.bincount(
+                (
+                    num_symbols**2 * states[:-2]
+                    + num_symbols * states[1:-1]
+                    + states[2:]
+                ).ravel(),
+                minlength=num_symbols**3,
+            )
+            .reshape(3 * (num_symbols,))[:2, :2, :2]
+            .astype(float)
+        )
+
+    @staticmethod
+    def _prefer_first_order(triples):
+        """Return whether BIC prefers order 1 over 2 given triples' counts."""
+
+        def get_sum(counts):
+            """Return the sum of n ln(n) over the counts."""
+
+            counts = counts[counts > 0]
+            return (counts * numpy.log(counts)).sum()
+
+        num_triples = triples.sum()
+        if num_triples == 0:
+            return False
+        pairs = triples.sum(axis=0)
+        log_likelihood_gain = (
+            get_sum(triples)
+            - get_sum(triples.sum(axis=2))
+            - get_sum(pairs)
+            + get_sum(pairs.sum(axis=1))
+        )
+        # Twice the gain vs. 2 extra parameters times ln(number of triples).
+        return log_likelihood_gain <= numpy.log(num_triples)
+
+    def __init__(self, states, max_thin):
+        """
+        Find the thinning and fit the chain.
+
+        Args:
+            states(array):    The state (0 or 1) of each walker at each of its
+                steps, shape (steps, walkers) and type int8, with `no_state`
+                past the last step of walkers that have fewer.
+
+            max_thin(int):    The largest thinning to try.
+        """
+
+        @cache
+        def is_first_order(thin):
+            """Return whether BIC prefers order 1 at one thinning."""
+
+            return self._prefer_first_order(self._count_triples(states[::thin]))
+
+        def stays_first_order(thin):
+            """Return whether BIC prefers order 1 at every doubling too."""
+
+            while thin <= max_thin:
+                if not is_first_order(thin):
+                    return False
+                thin *= 2
+            return True
+
+        for thin in range(1, max_thin + 1):
+            self.first_order = stays_first_order(thin)
+            if self.first_order:
+                break
+        self.thin = thin
+        pairs = self._count_triples(states[::thin]).sum(axis=0)
+        self.num_pairs = int(pairs.sum())
+        num_moves = numpy.array([pairs[0, 1], pairs[1, 0]])
+        num_starts = pairs.sum(axis=1)
+        # No step starts in a state never visited: 0 instead of 0 / 0.
+        self.move_probabilities = num_moves / numpy.maximum(num_starts, 1)
+
+    def get_burn_in(self, tolerance=1e-3):
+        """
+        Return the steps until the starting state is forgotten.
+
+        Args:
+            tolerance(float):    How close the probability of being in either
+                state must get to its equilibrium value.
+
+        Returns:
+            float:    The steps (not thinned). Infinity if walkers move one
+            way only (one state is draining), never, or at every step.
+        """
+
+        total = self.move_probabilities.sum()
+        if self.move_probabilities.min() == 0 or total == 2:
+            return numpy.inf
+        if total == 1:
+            # The next state does not depend on the current (log(0) below).
+            return 0.0
+        return (
+            self.thin
+            * numpy.log(tolerance * total / self.move_probabilities.max())
+            / numpy.log(abs(1 - total))
+        )
+
+    def get_share_error(self):
+        """
+        Return the error of the fraction of steps in each state.
+
+        Infinity unless walkers move both ways (see `get_burn_in()`).
+        """
+
+        total = self.move_probabilities.sum()
+        if self.move_probabilities.min() == 0:
+            return numpy.inf
+        return numpy.sqrt(
+            (2 - total)
+            * self.move_probabilities.prod()
+            / (total**3 * self.num_pairs)
+        )
+
+
+class GroupSteps:
+    """
+    The steps of each walker inside a group, in order, after a discard.
+
+    Attributes:
+        mean_steps(float):    The mean number of steps in the group of the
+            walkers ever in it (0 if there are none).
+
+        max_steps(int):    The most steps of any walker in the group.
+    """
+
+    def __init__(self, in_group, discard):
+        """
+        Find each walker's steps.
+
+        Args:
+            in_group(array):    Whether each position is in the group, shape
+                (steps, walkers).
+
+            discard(int):    The steps to discard at the start, of all walkers
+                (in the group or not).
+        """
+
+        self._discard = discard
+        in_group = in_group[discard:]
+        num_steps = in_group.sum(axis=0)
+        self.max_steps = int(num_steps.max())
+        self.mean_steps = (
+            num_steps[num_steps > 0].mean() if self.max_steps else 0.0
+        )
+        # Each walker's steps in the group first, in their original order.
+        self._order = numpy.argsort(~in_group, axis=0, kind="stable")[
+            : self.max_steps
+        ]
+        self._past_last = numpy.arange(self.max_steps)[:, None] >= num_steps
+
+    def get_states(self, indicator):
+        """
+        Return the walkers' states at their steps, as `TwoStateFit` needs.
+
+        Args:
+            indicator(array):    Whether each position (before the discard)
+                has the property, shape (steps, walkers).
+
+        Returns:
+            array:    The states, shape (`max_steps`, walkers).
+        """
+
+        states = numpy.take_along_axis(
+            indicator[self._discard :].astype(numpy.int8), self._order, axis=0
+        )
+        states[self._past_last] = TwoStateFit.no_state
+        return states
+
+    def get_fit(self, indicator):
+        """
+        Return the fit to a property, thinned by up to a tenth of `max_steps`.
+
+        Args:
+            indicator(array):    See `get_states()`.
+
+        Returns:
+            TwoStateFit:    The fit.
+        """
+
+        return TwoStateFit(
+            self.get_states(indicator), max(self.max_steps // 10, 1)
+        )
+
+
+def find_start_discards(
+    in_group, indicators, require_first_order, discard_step=0.02
+):
+    """
+    Return how many steps to discard for walkers to mix in each property.
+
+    This is the fewest steps that are at least as many as the burn-in fitted
+    to what remains after them, and leave a mean of at least as many steps in
+    the group per walker ever in it. The same steps are discarded for all
+    walkers: discarding instead each walker's own first steps in the group
+    would remove those after late entries but keep those before exits.
+
+    Args:
+        in_group(array):    Whether each position is in the group, shape
+            (steps, walkers).
+
+        indicators([array]):    For each property, whether each position has
+            it (same shape; only positions in the group matter).
+
+        require_first_order(bool):    Whether fits where a first-order chain
+            is not preferred at any thinning fail.
+
+        discard_step(float):    The discards tried are multiples of this
+            fraction of the window.
+
+    Returns:
+        [MixingResult]:    One for each property.
+    """
+
+    step = max(int(discard_step * in_group.shape[0]), 1)
+    results = {}
+    # The discard and the steps left after it cannot both exceed half.
+    for discard in range(0, in_group.shape[0] // 2 + 1, step):
+        steps = GroupSteps(in_group, discard)
+        if discard > 0 and steps.mean_steps < discard:
+            break
+        for index, indicator in enumerate(indicators):
+            if index in results and results[index].discard is not None:
+                continue
+            fit = steps.get_fit(indicator)
+            passed = fit.get_burn_in() <= discard and (
+                fit.first_order or not require_first_order
+            )
+            results[index] = MixingResult(
+                discard if passed else None, fit, steps.mean_steps
+            )
+        if all(result.discard is not None for result in results.values()):
+            break
+    return [results[index] for index in range(len(indicators))]
