@@ -29,6 +29,7 @@ from region_masses import estimate_region_masses
 from regions import build_region_rule
 from sample_params import SampleParams
 from walker_distances import get_walker_distances
+from walker_mixing import find_start_discards
 
 _logger = logging.getLogger(__name__)
 
@@ -68,16 +69,10 @@ def parse_command_line():
         "--group-max-dip",
         type=float,
         default=0.2,
-        help="A split is kept only if the density between the two halves, "
+        help="A split is tried only if the density between the two halves, "
         "along the line joining their means, drops below this fraction of "
-        "the lower of the two peaks.",
-    )
-    parser.add_argument(
-        "--group-min-crossings",
-        type=int,
-        default=20,
-        help="A split is kept only if walkers moved between the two halves "
-        "fewer times than this (N_min of TEC-142).",
+        "the lower of the two peaks. It is kept only if walkers also do not "
+        "mix between the halves (walker_mixing.py).",
     )
     parser.add_argument(
         "--group-min-split-walkers",
@@ -101,8 +96,9 @@ def parse_command_line():
         "--group-kmeans-restarts",
         type=int,
         default=50,
-        help="Each bisection tries this many 2-means runs and keeps the one "
-        "with the fewest crossings per position of its smaller half. About "
+        help="Each bisection tries this many 2-means runs and keeps the split "
+        "with the fewest crossings per position of its smaller half, of those "
+        "with a low enough dip between whose halves walkers do not mix. About "
         "0.35 s per run per 400 000 positions.",
     )
     parser.add_argument(
@@ -293,21 +289,49 @@ def parse_command_line():
     return parser.parse_args()
 
 
-def bisect(  # pylint: disable=too-many-locals
-    positions, selected, rng, num_restarts, max_iterations
-):
+def fit_kmeans(standardized, rng, max_iterations):
     """
-    Split a group of walker positions in two, with the fewest crossings.
+    Split points in two by one 2-means run, from a random start.
 
-    Each 2-means run (in coordinates standardized to the group) gives a
-    trial split. The one returned has the fewest walker moves between its
-    halves per position in its smaller half: normalizing keeps lopsided
-    splits, which see few crossings only because they cut off a thinly
-    visited edge, from being favored.
+    The run must converge strictly (an iteration that changes no label), so
+    the points are split exactly as ``KMeans.predict()`` with the final
+    centers splits any other point (bridge sampling draws).
 
-    Every run must converge strictly (an iteration that changes no label),
-    so the positions are split exactly as ``KMeans.predict()`` with the
-    final centers splits any other point (bridge sampling draws).
+    Args:
+        standardized(array):    The (standardized) points, one per row.
+
+        rng(numpy.random.Generator):    Seeds the run.
+
+        max_iterations(int):    The iteration limit. Reaching it raises an
+            error: the run was still converging.
+
+    Returns:
+        KMeans:    The fit.
+    """
+
+    kmeans = KMeans(
+        n_clusters=2,
+        init="k-means++",
+        n_init=1,
+        max_iter=max_iterations,
+        tol=0.0,
+        random_state=int(rng.integers(2**32)),
+    ).fit(standardized)
+    if kmeans.n_iter_ >= max_iterations:
+        raise RuntimeError(
+            f"2-means did not converge within {max_iterations:d} "
+            "iterations (--group-kmeans-max-iterations)."
+        )
+    return kmeans
+
+
+def bisect(positions, selected, rng, config):
+    """
+    Return the ways to split a group of walker positions at a density dip.
+
+    Each 2-means run (in coordinates standardized to the group) gives a trial
+    split. The distinct ones with a deep enough density dip between their
+    halves are returned.
 
     Args:
         positions(array):    All walker positions, shape (steps, walkers,
@@ -318,75 +342,69 @@ def bisect(  # pylint: disable=too-many-locals
 
         rng(numpy.random.Generator):    Seeds the 2-means runs.
 
-        num_restarts(int):    How many 2-means runs to try.
-
-        max_iterations(int):    The iteration limit of each run. Reaching
-            it raises an error: the run was still converging.
+        config:    The command line configuration (``group_max_dip``,
+            ``group_histogram_bins`` and the ``group_kmeans_*`` options).
 
     Returns:
-        dict or None:
-            ``in_second``: whether each position of the group (in the order
-            of ``positions[selected]``) is in the second half;
-            ``projection``: those positions projected onto the line joining
-            the means of the two halves (scaled so the means are at 0 and
-            1); ``crossings``: the number of crossings between the halves;
-            ``classifier``: the fitted ``KMeans`` (``kmeans``) and the
-            ``mean`` and ``scale`` that standardize positions for it. None
-            if every run left a half empty.
+        ([dict], float):
+            The splits, fewest crossings first (not deepest dip, which is only
+            measured along the line between the means, and so may miss a
+            shallower part). Entries: ``in_second``: whether each position is
+            in the second half, shape (steps, walkers); ``dip``: see
+            `get_dip()`; ``crossing_rate``: the number of walker moves between
+            the halves per position in the smaller half (normalizing keeps
+            lopsided splits, which see few moves only because they cut off a
+            thinly visited edge, from being favored); ``classifier``: the fitted
+            ``KMeans`` (``kmeans``) and the ``mean`` and ``scale`` that
+            standardize positions for it. Also the lowest dip of all runs
+            (infinity if every run left a half empty).
     """
 
     points = positions[selected]
     mean = points.mean(axis=0)
     scale = points.std(axis=0)
     scale[scale == 0] = 1.0
-    standardized = (points - mean) / scale
-    halves = numpy.zeros(selected.shape, dtype=int)
-    best_rate = numpy.inf
-    best = None
-    for _ in range(num_restarts):
-        kmeans = KMeans(
-            n_clusters=2,
-            init="k-means++",
-            n_init=1,
-            max_iter=max_iterations,
-            tol=0.0,
-            random_state=int(rng.integers(2**32)),
-        )
-        assignment = kmeans.fit_predict(standardized)
-        if kmeans.n_iter_ >= max_iterations:
-            raise RuntimeError(
-                f"2-means did not converge within {max_iterations:d} "
-                "iterations (--group-kmeans-max-iterations)."
-            )
-        sizes = numpy.bincount(assignment, minlength=2)
+    points = (points - mean) / scale
+    splits = {}
+    lowest_dip = numpy.inf
+    for _ in range(config.group_kmeans_restarts):
+        kmeans = fit_kmeans(points, rng, config.group_kmeans_max_iterations)
+        sizes = numpy.bincount(kmeans.labels_, minlength=2)
         if sizes.min() == 0:
             continue
-        halves[selected] = assignment + 1
-        crossings = count_crossings(halves, 1, 2)
-        if crossings / sizes.min() < best_rate:
-            best_rate = crossings / sizes.min()
-            best = (kmeans, assignment, crossings)
-    if best is None:
-        return None
-    kmeans, assignment, crossings = best
-    centers = kmeans.cluster_centers_
-    axis = centers[1] - centers[0]
-    return {
-        "in_second": assignment == 1,
-        "projection": (standardized - centers[0]) @ axis / (axis @ axis),
-        "crossings": crossings,
-        "classifier": {"kmeans": kmeans, "mean": mean, "scale": scale},
-    }
+        dip = get_dip(
+            points, kmeans.cluster_centers_, config.group_histogram_bins
+        )
+        lowest_dip = min(lowest_dip, dip)
+        # The same for splits that differ only in which half is the second.
+        key = (kmeans.labels_ == kmeans.labels_[0]).tobytes()
+        if dip >= config.group_max_dip or key in splits:
+            continue
+        in_second = numpy.zeros(selected.shape, dtype=bool)
+        in_second[selected] = kmeans.labels_ == 1
+        splits[key] = {
+            "in_second": in_second,
+            "dip": dip,
+            "crossing_rate": count_crossings(selected, in_second) / sizes.min(),
+            "classifier": {"kmeans": kmeans, "mean": mean, "scale": scale},
+        }
+    return (
+        sorted(splits.values(), key=lambda split: split["crossing_rate"]),
+        lowest_dip,
+    )
 
 
-def get_dip(projection, num_bins):
+def get_dip(points, centers, num_bins):
     """
     Return how deep the density dips between the two halves of a bisection.
 
+    The points are projected onto the line joining the means of the two
+    halves, scaled so the means are at 0 and 1.
+
     Args:
-        projection(array):    The points projected onto the line joining the
-            means of the two halves, scaled so the means are at 0 and 1 (see
-            `bisect()`).
+        points(array):    The points split, one per row.
+
+        centers(array):    The means of the two halves.
 
         num_bins(int):    The number of histogram bins between -0.5 and 1.5.
 
@@ -396,8 +414,11 @@ def get_dip(projection, num_bins):
             gap, near 1 for none.
     """
 
+    axis = centers[1] - centers[0]
     counts, edges = numpy.histogram(
-        projection, bins=num_bins, range=(-0.5, 1.5)
+        (points - centers[0]) @ axis / (axis @ axis),
+        bins=num_bins,
+        range=(-0.5, 1.5),
     )
     smoothed = numpy.convolve(counts, numpy.ones(3) / 3, mode="same")
     in_first = 0.5 * (edges[1:] + edges[:-1]) < 0.5
@@ -407,13 +428,13 @@ def get_dip(projection, num_bins):
     return lowest / min(smoothed[first_peak], smoothed[second_peak])
 
 
-def count_crossings(labels, first, second):
-    """Return how many times walkers moved between two groups."""
+def count_crossings(in_group, in_second):
+    """Return how many times walkers moved between two halves of a group."""
 
-    before, after = labels[:-1], labels[1:]
     return int(
-        numpy.sum((before == first) & (after == second))
-        + numpy.sum((before == second) & (after == first))
+        numpy.sum(
+            in_group[:-1] & in_group[1:] & (in_second[:-1] != in_second[1:])
+        )
     )
 
 
@@ -421,13 +442,14 @@ def find_coarse_groups(positions, config):
     """
     Return the coarse group of every walker position (step 1a of TEC-142).
 
-    Groups are bisected recursively by 2-means. A split is kept only if the
-    density dips between the two halves (`get_dip()` below
-    ``config.group_max_dip``) and walkers moved between them fewer than
-    ``config.group_min_crossings`` times. A group whose split is rejected is
-    not tried again, so a group hiding behind a rejected split (e.g. the
-    middle one of three in a row, if every 2-means run cut through it) is
-    missed here; `find_isolated_walkers()` catches it.
+    Groups are bisected recursively by 2-means. Of the splits where the
+    density dips between the two halves (see `bisect()`), the first between
+    whose halves walkers do not mix (see `walker_mixing.py`) is kept. Trying
+    the next split if walkers mix matters: otherwise a split they mix across
+    could hide one they do not. A group with no such split is not tried
+    again, so a group that every 2-means run misses (e.g. the middle one of
+    three in a row, if every run cut through it) is missed here;
+    `find_isolated_walkers()` catches it.
 
     Args:
         positions(array):    The walker positions after the burn-in, shape
@@ -439,57 +461,52 @@ def find_coarse_groups(positions, config):
     Returns:
         (array, [dict]):
             The group of each position, shape (steps, walkers), and a
-            record of each split tried: the group split, the new group of
-            its second half, its classifier (see `bisect()`), the walkers
-            ever in each half, the dip, the crossings and whether the split
-            was kept. Replaying the kept splits in order, each classifying
-            the points currently in its group, reproduces the labels.
+            record of each split tested for mixing, with the entries of
+            `bisect()` other than ``in_second`` and: ``group``: the group
+            split; ``new_group``: the group of its second half; ``walkers``:
+            the numbers of walkers ever in each half; ``mixing``: the
+            `MixingResult`; ``kept``: whether the group was split. Replaying
+            the kept splits in order, each classifying the points currently
+            in its group, reproduces the labels.
     """
 
     rng = numpy.random.default_rng(config.seed)
     labels = numpy.zeros(positions.shape[:2], dtype=int)
     num_groups = 1
     pending = [0]
-    splits = []
+    tested = []
     while pending:
         group = pending.pop()
         selected = labels == group
         if selected.any(axis=0).sum() < config.group_min_split_walkers:
             continue
-        bisection = bisect(
-            positions,
-            selected,
-            rng,
-            config.group_kmeans_restarts,
-            config.group_kmeans_max_iterations,
-        )
-        if bisection is None:
-            continue
-        trial = labels.copy()
-        trial[selected] = numpy.where(bisection["in_second"], num_groups, group)
-        split = {
-            "group": group,
-            "new_group": num_groups,
-            "classifier": bisection["classifier"],
-            "walkers": tuple(
-                int((trial == label).any(axis=0).sum())
-                for label in (group, num_groups)
-            ),
-            "dip": get_dip(
-                bisection["projection"], config.group_histogram_bins
-            ),
-            "crossings": bisection["crossings"],
-        }
-        split["kept"] = (
-            split["dip"] < config.group_max_dip
-            and split["crossings"] < config.group_min_crossings
-        )
-        splits.append(split)
-        if split["kept"]:
-            labels = trial
-            pending.extend((group, num_groups))
-            num_groups += 1
-    return labels, splits
+        splits, lowest_dip = bisect(positions, selected, rng, config)
+        if not splits:
+            _logger.info(
+                "Group %d is not split: the lowest density dip is %.2f.",
+                group,
+                lowest_dip,
+            )
+        for split in splits:
+            in_second = split.pop("in_second")
+            mixing = find_start_discards(selected, [in_second], True)[0]
+            split.update(
+                group=group,
+                new_group=num_groups,
+                walkers=(
+                    int((selected & ~in_second).any(axis=0).sum()),
+                    int(in_second.any(axis=0).sum()),
+                ),
+                mixing=mixing,
+                kept=mixing.discard is None,
+            )
+            tested.append(split)
+            if split["kept"]:
+                labels[in_second] = num_groups
+                pending.extend((group, num_groups))
+                num_groups += 1
+                break
+    return labels, tested
 
 
 def find_isolated_sets(walker_positions, coarse_group, rng, config):
@@ -895,16 +912,22 @@ def main(config, main_chain=None):
     coarse_labels, splits = find_coarse_groups(positions, config)
     for split in splits:
         _logger.info(
-            "Split of group %d (%d | %d walkers ever): dip %.2f, %d "
-            "crossings: %s.",
+            "Split of group %d (%d | %d walkers ever): dip %.2f, %.2g "
+            "crossings per position, thinning %d steps, burn-in %.3g steps "
+            "(%.3g in the group per walker), share error %.2g: %s.",
             split["group"],
             *split["walkers"],
             split["dip"],
-            split["crossings"],
+            split["crossing_rate"],
+            split["mixing"].fit.thin * config.thin,
+            split["mixing"].fit.get_burn_in() * config.thin,
+            split["mixing"].mean_steps * config.thin,
+            split["mixing"].fit.get_share_error(),
             (
-                f"kept as {split['group']} | {split['new_group']}"
+                f"not mixed, kept as {split['group']} | {split['new_group']}"
                 if split["kept"]
-                else "rejected"
+                else "mixed after discarding "
+                f"{split['mixing'].discard * config.thin} steps"
             ),
         )
     labels, isolated = find_isolated_walkers(positions, coarse_labels, config)
