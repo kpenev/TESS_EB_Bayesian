@@ -49,8 +49,8 @@ class RegionRule:
 
         Args:
             grouping(dict):    The grouping of the main chain's positions:
-                ``splits``, the record of the 1a splits tried (see
-                `postprocess.find_coarse_groups()`); ``coarse_labels``, the
+                ``splits``, the record of the 1a splits tested (see
+                `walker_groups.find_groups()`); ``coarse_labels``, the
                 1a leaf of each position, shape (steps, walkers); ``labels``,
                 the group of each position after 1b, discards and merges;
                 and ``large_groups``, the labels of the large groups.
@@ -397,7 +397,7 @@ def build_region_rule(main_chain, grouping, verdicts, small_samples, config):
         main_chain(MainChain):    The main chain.
 
         grouping(dict):    ``splits`` and ``coarse_labels`` from
-            `postprocess.find_coarse_groups()`, ``labels`` (the group of each
+            `walker_groups.find_groups()`, ``labels`` (the group of each
             position after 1b and merges, see
             `local_chain.resolve_small_groups()`) and ``discarded`` (the
             discarded groups).

@@ -19,23 +19,23 @@ from functools import cache
 import numpy
 
 MixingResult = namedtuple(
-    "MixingResult", ["discard", "fit", "mean_steps", "drift", "drift_error"]
+    "MixingResult",
+    ["mixed", "discard", "fit", "mean_steps", "drift", "drift_error"],
 )
 """
-The outcome of `find_start_discards()` for one property.
+Whether walkers mix in one property after a discard.
 
 Attributes:
-    discard(int or None):    The steps to discard at the start of the window,
-        None if no discard is long enough, leaves enough steps and stops the
-        drift.
+    mixed(bool):    Whether they do (see `GroupSteps.test_mixing()`).
 
-    fit(TwoStateFit):    The fit after the discard (after the last one tried
-        if there is none).
+    discard(int):    The steps discarded at the start of the window.
+
+    fit(TwoStateFit):    The fit to the steps after the discard.
 
     mean_steps(float):    The mean number of steps in the group of the walkers
-        ever in it, after that same discard.
+        ever in it, after the discard.
 
-    drift(float):    The change of the share of the property, after that same
+    drift(float):    The change of the share of the property, after the
         discard (see `GroupSteps.get_drift()`).
 
     drift_error(float):    The error of ``drift``.
@@ -55,7 +55,7 @@ class TwoStateFit:
 
     The move probabilities are assumed not to change with time, so the steps
     given must be those left after any start discard. The fit is repeated for
-    each discard tried (see `find_start_discards()`).
+    each discard tried (see `scan_discards()`).
 
     Attributes:
         thin(int):    The thinning used: the largest one tried if a
@@ -240,6 +240,9 @@ class GroupSteps:
     The steps of each walker inside a group, in order, after a discard.
 
     Attributes:
+        discard(int):    The steps discarded at the start, of all walkers (in
+            the group or not).
+
         mean_steps(float):    The mean number of steps in the group of the
             walkers ever in it (0 if there are none).
 
@@ -258,7 +261,7 @@ class GroupSteps:
                 (in the group or not).
         """
 
-        self._discard = discard
+        self.discard = discard
         in_group = in_group[discard:]
         self._in_group = in_group
         num_steps = in_group.sum(axis=0)
@@ -285,10 +288,24 @@ class GroupSteps:
         """
 
         states = numpy.take_along_axis(
-            indicator[self._discard :].astype(numpy.int8), self._order, axis=0
+            indicator[self.discard :].astype(numpy.int8), self._order, axis=0
         )
         states[self._past_last] = TwoStateFit.no_state
         return states
+
+    def get_values(self, values):
+        """
+        Return the values at all the steps, of all walkers.
+
+        Args:
+            values(array):    The value at each position (before the discard),
+                shape (steps, walkers).
+
+        Returns:
+            array:    The values in the group, 1-D.
+        """
+
+        return values[self.discard :][self._in_group]
 
     def get_fit(self, indicator):
         """
@@ -330,7 +347,7 @@ class GroupSteps:
                 have positions in the group.
         """
 
-        indicator = indicator[self._discard :] & self._in_group
+        indicator = indicator[self.discard :] & self._in_group
         share = indicator.sum() / self._in_group.sum()
 
         def get_part(part):
@@ -361,65 +378,91 @@ class GroupSteps:
             numpy.sqrt(early_variance + late_variance),
         )
 
+    def test_mixing(self, indicator, require_first_order, max_drift=3.0):
+        """
+        Test if walkers mix in a property after the discard.
 
-def find_start_discards(
-    in_group, indicators, require_first_order, discard_step=0.02, max_drift=3.0
-):
+        They do if the burn-in fitted to the steps is at most the discard, and
+        the steps do not drift (see `get_drift()`): the fit assumes move
+        probabilities that do not change with time. The steps must also be at
+        least as many as the discard (see `scan_discards()`).
+
+        Args:
+            indicator(array):    See `get_states()`.
+
+            require_first_order(bool):    Whether walkers do not mix if a
+                first-order chain is not preferred at any thinning.
+
+            max_drift(float):    The drift must be less than this many times
+                its error.
+
+        Returns:
+            MixingResult:    The outcome.
+        """
+
+        fit = self.get_fit(indicator)
+        drift, drift_error = self.get_drift(indicator, fit)
+        mixed = bool(
+            fit.get_burn_in() <= self.discard
+            and (fit.first_order or not require_first_order)
+            and abs(drift) < max_drift * drift_error
+        )
+        return MixingResult(
+            mixed, self.discard, fit, self.mean_steps, drift, drift_error
+        )
+
+
+def scan_discards(in_group, discard_step=0.02):
     """
-    Return how many steps to discard for walkers to mix in each property.
+    Discard more and more steps from the start until too few are left.
 
-    This is the fewest steps that are at least as many as the burn-in fitted
-    to what remains after them, leave a mean of at least as many steps in the
-    group per walker ever in it, and leave steps that no longer drift (see
-    `GroupSteps.get_drift()`): the fit assumes move probabilities that do not
-    change with time. The same steps are discarded for all walkers: discarding
-    instead each walker's own first steps in the group would remove those
-    after late entries but keep those before exits.
+    Too few means that the walkers ever in the group have, on average, fewer
+    steps left in it than were discarded. The same steps are discarded for all
+    walkers: discarding instead each walker's own first steps in the group
+    would remove those after late entries but keep those before exits.
 
     Args:
         in_group(array):    Whether each position is in the group, shape
             (steps, walkers).
 
-        indicators([array]):    For each property, whether each position has
-            it (same shape; only positions in the group matter).
-
-        require_first_order(bool):    Whether fits where a first-order chain
-            is not preferred at any thinning fail.
-
         discard_step(float):    The discards tried are multiples of this
             fraction of the window.
 
-        max_drift(float):    The drift must be less than this many times its
-            error.
-
-    Returns:
-        [MixingResult]:    One for each property.
+    Yields:
+        GroupSteps:    The steps after each discard, fewest discarded first,
+        starting with none.
     """
 
     step = max(int(discard_step * in_group.shape[0]), 1)
-    results = {}
     # The discard and the steps left after it cannot both exceed half.
     for discard in range(0, in_group.shape[0] // 2 + 1, step):
         steps = GroupSteps(in_group, discard)
-        if discard > 0 and steps.mean_steps < discard:
+        if steps.mean_steps < discard:
+            return
+        yield steps
+
+
+def find_start_discard(in_group, indicator):
+    """
+    Find the fewest steps to discard for walkers to mix in a property.
+
+    Walkers do not mix if a first-order chain is not preferred at any
+    thinning.
+
+    Args:
+        in_group(array):    Whether each position is in the group, shape
+            (steps, walkers).
+
+        indicator(array):    Whether each position has the property (same
+            shape; only positions in the group matter).
+
+    Returns:
+        MixingResult:    The test after that discard. If walkers do not mix
+        after any discard, the test after the longest one tried.
+    """
+
+    for steps in scan_discards(in_group):
+        result = steps.test_mixing(indicator, require_first_order=True)
+        if result.mixed:
             break
-        for index, indicator in enumerate(indicators):
-            if index in results and results[index].discard is not None:
-                continue
-            fit = steps.get_fit(indicator)
-            drift, drift_error = steps.get_drift(indicator, fit)
-            passed = (
-                fit.get_burn_in() <= discard
-                and (fit.first_order or not require_first_order)
-                and abs(drift) < max_drift * drift_error
-            )
-            results[index] = MixingResult(
-                discard if passed else None,
-                fit,
-                steps.mean_steps,
-                drift,
-                drift_error,
-            )
-        if all(result.discard is not None for result in results.values()):
-            break
-    return [results[index] for index in range(len(indicators))]
+    return result
