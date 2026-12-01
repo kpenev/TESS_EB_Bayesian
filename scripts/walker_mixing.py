@@ -18,19 +18,27 @@ from functools import cache
 
 import numpy
 
-MixingResult = namedtuple("MixingResult", ["discard", "fit", "mean_steps"])
+MixingResult = namedtuple(
+    "MixingResult", ["discard", "fit", "mean_steps", "drift", "drift_error"]
+)
 """
 The outcome of `find_start_discards()` for one property.
 
 Attributes:
     discard(int or None):    The steps to discard at the start of the window,
-        None if no discard is long enough and leaves enough steps.
+        None if no discard is long enough, leaves enough steps and stops the
+        drift.
 
     fit(TwoStateFit):    The fit after the discard (after the last one tried
         if there is none).
 
     mean_steps(float):    The mean number of steps in the group of the walkers
         ever in it, after that same discard.
+
+    drift(float):    The change of the share of the property, after that same
+        discard (see `GroupSteps.get_drift()`).
+
+    drift_error(float):    The error of ``drift``.
 """
 
 
@@ -186,6 +194,46 @@ class TwoStateFit:
             / (total**3 * self.num_pairs)
         )
 
+    def get_mean_variance(self, num_steps, share):
+        """
+        Return the variance of the mean state of a walker's successive steps.
+
+        In equilibrium, each step multiplies the expected departure of a
+        walker's state from its mean by a factor lambda (``memory``). So the
+        covariance of states k steps apart is p (1 - p) lambda^k, with p the
+        ``share``. The variance of the mean of n steps is the sum over all
+        pairs of steps, divided by n^2:
+
+            p (1 - p) / n^2 (n + 2 sum_{k=1}^{n-1} (n - k) lambda^k)
+
+        where the sum is n lambda / (1 - lambda)
+        - lambda (1 - lambda^n) / (1 - lambda)^2. For large n this tends to
+        p (1 - p) (1 + lambda) / (n (1 - lambda)), but it holds for any n, even
+        fewer steps than it takes to forget the starting state. The fit has
+        every `thin`-th step, so lambda^thin is 1 minus the sum of the move
+        probabilities (if that is negative, lambda is set to 0, which
+        overestimates the variance).
+        Walkers must move both ways (see `get_burn_in()`).
+
+        Args:
+            num_steps(array):    The number of (not thinned) steps averaged,
+                for each walker.
+
+            share(float):    The fraction of steps in state 1.
+
+        Returns:
+            array:    The variance for each walker.
+        """
+
+        memory = max(1 - self.move_probabilities.sum(), 0) ** (1 / self.thin)
+        return (share * (1 - share) / num_steps) * (
+            (1 + memory) / (1 - memory)
+            - 2
+            * memory
+            * (1 - memory**num_steps)
+            / (num_steps * (1 - memory) ** 2)
+        )
+
 
 class GroupSteps:
     """
@@ -212,6 +260,7 @@ class GroupSteps:
 
         self._discard = discard
         in_group = in_group[discard:]
+        self._in_group = in_group
         num_steps = in_group.sum(axis=0)
         self.max_steps = int(num_steps.max())
         self.mean_steps = (
@@ -256,18 +305,76 @@ class GroupSteps:
             self.get_states(indicator), max(self.max_steps // 10, 1)
         )
 
+    def get_drift(self, indicator, fit, early=0.1, late=0.5):
+        """
+        Return how much the share of a property changes after the discard.
+
+        This is Geweke's test, with errors from the fit: the share of the
+        positions in the group which have the property is compared between
+        the first and the last part of what remains, cut at the same steps
+        for all walkers.
+
+        Args:
+            indicator(array):    See `get_states()`.
+
+            fit(TwoStateFit):    The fit to the property.
+
+            early(float):    The fraction of what remains in the first part.
+
+            late(float):    The fraction of what remains in the last part.
+
+        Returns:
+            (float, float):
+                The difference between the shares (first minus last part) and
+                its error. NaN unless walkers move both ways and both parts
+                have positions in the group.
+        """
+
+        indicator = indicator[self._discard :] & self._in_group
+        share = indicator.sum() / self._in_group.sum()
+
+        def get_part(part):
+            """Return the share and its variance in a slice of the steps."""
+
+            num_steps = self._in_group[part].sum(axis=0)
+            num_steps = num_steps[num_steps > 0]
+            total = num_steps.sum()
+            if total == 0:
+                return numpy.nan, numpy.nan
+            return (
+                indicator[part].sum() / total,
+                (num_steps**2 * fit.get_mean_variance(num_steps, share)).sum()
+                / total**2,
+            )
+
+        if fit.move_probabilities.min() == 0:
+            return numpy.nan, numpy.nan
+        num_steps = len(indicator)
+        early_share, early_variance = get_part(
+            slice(max(int(early * num_steps), 1))
+        )
+        late_share, late_variance = get_part(
+            slice(num_steps - int(late * num_steps), None)
+        )
+        return (
+            early_share - late_share,
+            numpy.sqrt(early_variance + late_variance),
+        )
+
 
 def find_start_discards(
-    in_group, indicators, require_first_order, discard_step=0.02
+    in_group, indicators, require_first_order, discard_step=0.02, max_drift=3.0
 ):
     """
     Return how many steps to discard for walkers to mix in each property.
 
     This is the fewest steps that are at least as many as the burn-in fitted
-    to what remains after them, and leave a mean of at least as many steps in
-    the group per walker ever in it. The same steps are discarded for all
-    walkers: discarding instead each walker's own first steps in the group
-    would remove those after late entries but keep those before exits.
+    to what remains after them, leave a mean of at least as many steps in the
+    group per walker ever in it, and leave steps that no longer drift (see
+    `GroupSteps.get_drift()`): the fit assumes move probabilities that do not
+    change with time. The same steps are discarded for all walkers: discarding
+    instead each walker's own first steps in the group would remove those
+    after late entries but keep those before exits.
 
     Args:
         in_group(array):    Whether each position is in the group, shape
@@ -281,6 +388,9 @@ def find_start_discards(
 
         discard_step(float):    The discards tried are multiples of this
             fraction of the window.
+
+        max_drift(float):    The drift must be less than this many times its
+            error.
 
     Returns:
         [MixingResult]:    One for each property.
@@ -297,11 +407,18 @@ def find_start_discards(
             if index in results and results[index].discard is not None:
                 continue
             fit = steps.get_fit(indicator)
-            passed = fit.get_burn_in() <= discard and (
-                fit.first_order or not require_first_order
+            drift, drift_error = steps.get_drift(indicator, fit)
+            passed = (
+                fit.get_burn_in() <= discard
+                and (fit.first_order or not require_first_order)
+                and abs(drift) < max_drift * drift_error
             )
             results[index] = MixingResult(
-                discard if passed else None, fit, steps.mean_steps
+                discard if passed else None,
+                fit,
+                steps.mean_steps,
+                drift,
+                drift_error,
             )
         if all(result.discard is not None for result in results.values()):
             break

@@ -914,7 +914,8 @@ def main(config, main_chain=None):
         _logger.info(
             "Split of group %d (%d | %d walkers ever): dip %.2f, %.2g "
             "crossings per position, thinning %d steps, burn-in %.3g steps "
-            "(%.3g in the group per walker), share error %.2g: %s.",
+            "(%.3g in the group per walker), share error %.2g, drift "
+            "%.2g +- %.2g: %s.",
             split["group"],
             *split["walkers"],
             split["dip"],
@@ -923,6 +924,8 @@ def main(config, main_chain=None):
             split["mixing"].fit.get_burn_in() * config.thin,
             split["mixing"].mean_steps * config.thin,
             split["mixing"].fit.get_share_error(),
+            split["mixing"].drift,
+            split["mixing"].drift_error,
             (
                 f"not mixed, kept as {split['group']} | {split['new_group']}"
                 if split["kept"]
