@@ -8,8 +8,8 @@ systemd-run --scope -p MemoryMax=24G --user \
     --chain-expression 'Age=age_gyr' \
     --chain-expression '$[M/H]$=meh' \
     --chain-expression '$P_{orb}$=per' \
-    --chain-expression 'e=ecc' \
-    --chain-expression '$\omega$=w' \
+    --chain-expression '$e\cos\omega$=ecc*cos(radians(w))' \
+    --chain-expression '$e\sin\omega$=ecc*sin(radians(w))' \
     --chain-expression 'b=primary_impact_param' \
     --chain-expression '$T_0$=eclipse_time' \
     > \
