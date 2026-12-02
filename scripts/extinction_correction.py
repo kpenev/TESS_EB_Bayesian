@@ -3,18 +3,21 @@
 """Utilities for calculating and predicting broadband magnitudes of EBs."""
 
 import logging
+from os import getpid, path
 from time import monotonic, sleep
 
 import numpy
 from astroquery.mast import Catalogs
 from astroquery.gaia import GaiaClass
+from astroquery.utils.tap.core import TapPlus
 from astropy.coordinates import SkyCoord
 from astropy.table import Table
 from astropy import units
 from dustmaps.bayestar import BayestarQuery
+from requests.exceptions import HTTPError
 from scipy.stats import norm
 
-from paths import gaia_extinction_model
+from paths import gaia_credentials, gaia_extinction_model
 
 _logger = logging.getLogger(__name__)
 
@@ -143,24 +146,150 @@ class GaiaExtinctionCoefficients:
         )
 
 
-def query_gaia(query, *, timeout=600.0, attempts=3, poll_interval=2.0):
+# The Gaia archive client of each process (keyed by process ID: a client
+# inherited through fork shares its connection with the parent).
+_gaia_clients = {}
+
+
+def _get_gaia_client():
     """
-    Run an asynchronous Gaia archive query, giving up on jobs that hang.
+    Return this process's Gaia archive client, logged in if possible.
+
+    Logs in with the credentials file ``paths.gaia_credentials`` if it exists,
+    so the jobs count against that user's queue rather than the queue shared
+    by anonymous users; otherwise queries run anonymously.
+
+    Raises:
+        requests.exceptions.HTTPError:    If the login is rejected.
+    """
+
+    client = _gaia_clients.get(getpid())
+    if client is None:
+        client = GaiaClass(show_server_messages=False)
+        if path.exists(gaia_credentials):
+            # GaiaClass.login only logs a rejected login; TapPlus.login
+            # raises, and the TAP server is all the queries need.
+            TapPlus.login(client, credentials_file=gaia_credentials)
+        else:
+            _logger.warning(
+                "No Gaia credentials file %s, querying anonymously.",
+                gaia_credentials,
+            )
+        _gaia_clients[getpid()] = client
+    return client
+
+
+def _remove_gaia_job(gaia, job):
+    """Delete a job from the archive (aborting it if still running)."""
+
+    try:
+        gaia.remove_jobs([job.jobid])
+    except Exception as error:  # pylint: disable=broad-exception-caught
+        _logger.warning("Could not delete Gaia job %s: %s", job.jobid, error)
+
+
+def _launch_gaia_job(gaia, query, max_wait):
+    """
+    Submit a query, waiting while the archive refuses new jobs.
+
+    The archive rejects a submission (HTTP 429) while the user's queue is
+    full. Such rejections are retried with increasing waits (30 s, doubling,
+    at most 10 min) for up to ``max_wait`` seconds in total.
+
+    Raises:
+        requests.exceptions.HTTPError:    If the archive still rejects the
+            submission after ``max_wait`` seconds.
+    """
+
+    give_up = monotonic() + max_wait
+    wait = 30.0
+    while True:
+        try:
+            return gaia.launch_job_async(query, background=True, verbose=True)
+        except HTTPError as error:
+            if monotonic() + wait > give_up:
+                raise
+            _logger.warning(
+                "Gaia archive rejected the query (%s), retrying in %d s.",
+                error,
+                wait,
+            )
+            sleep(wait)
+            wait = min(2.0 * wait, 600.0)
+
+
+def _wait_for_gaia_job(job, timeout, max_wait, poll_interval):
+    """
+    Wait for a submitted job, telling a slow queue from a hung job.
+
+    A job waiting its turn (PENDING or QUEUED) is waited for up to
+    ``max_wait`` seconds from submission: it is not stuck, and a new job would
+    only queue behind it. Only time spent EXECUTING counts against
+    ``timeout``.
+
+    Returns:
+        astropy.table.Table or None:    The results, or None if the job has
+        been EXECUTING for more than ``timeout`` seconds (hung).
+
+    Raises:
+        RuntimeError:    If the job ends in a phase other than COMPLETED.
+
+        TimeoutError:    If the job is still waiting to run after
+            ``max_wait`` seconds.
+    """
+
+    queue_deadline = monotonic() + max_wait
+    run_deadline = None
+    while True:
+        phase = job.get_phase(update=True).strip().upper()
+        if phase == "COMPLETED":
+            return job.get_results()
+        if phase == "EXECUTING":
+            if run_deadline is None:
+                run_deadline = monotonic() + timeout
+            elif monotonic() > run_deadline:
+                return None
+        elif phase in ("PENDING", "QUEUED"):
+            if monotonic() > queue_deadline:
+                raise TimeoutError(
+                    f"Gaia job {job.jobid} still {phase} after {max_wait} s"
+                )
+        else:
+            raise RuntimeError(
+                f"Gaia job {job.jobid} ended in phase {phase}"
+            )
+        sleep(poll_interval)
+
+
+def query_gaia(
+    query, *, timeout=600.0, attempts=3, poll_interval=2.0, max_wait=7200.0
+):
+    """
+    Run an asynchronous Gaia archive query, resubmitting jobs that hang.
 
     The archive occasionally leaves a job EXECUTING indefinitely, and
     astroquery's own wait polls with no time limit. Instead, the job is
-    submitted without waiting, its phase is polled here, and a job not
-    finished within ``timeout`` seconds is abandoned and submitted again
-    (astroquery only aborts jobs that have not started yet).
+    submitted without waiting and its phase is polled here. A job that has
+    been EXECUTING for more than ``timeout`` seconds is deleted and submitted
+    again; a job still waiting in the queue is never resubmitted (see
+    ``_wait_for_gaia_job``), so each query has one job in the queue at a time.
+    Every job is deleted from the archive once done with, so none are left
+    occupying the user's queue (the archive refuses new jobs while 50 are
+    queued or running). Submissions the archive refuses are retried (see
+    ``_launch_gaia_job``).
 
     Args:
         query(str):    The ADQL query.
 
-        timeout(float):    Seconds to wait for each job to finish.
+        timeout(float):    Seconds a job may spend EXECUTING before it is
+            considered hung.
 
         attempts(int):    How many times to submit the job.
 
         poll_interval(float):    Seconds between checks of the job phase.
+
+        max_wait(float):    Seconds to keep retrying a submission the archive
+            refuses, and to wait for a submitted job to start running.
 
     Returns:
         astropy.table.Table:    The query results.
@@ -168,26 +297,27 @@ def query_gaia(query, *, timeout=600.0, attempts=3, poll_interval=2.0):
     Raises:
         RuntimeError:    If the job ends in a phase other than COMPLETED.
 
-        TimeoutError:    If no attempt finished within ``timeout``.
+        TimeoutError:    If a job did not start running within ``max_wait``
+            seconds, or every attempt hung.
+
+        requests.exceptions.HTTPError:    If the archive refused the
+            submission for ``max_wait`` seconds, or rejected the login.
     """
 
-    gaia = GaiaClass()
+    gaia = _get_gaia_client()
     for attempt in range(1, attempts + 1):
-        job = gaia.launch_job_async(query, background=True, verbose=True)
-        deadline = monotonic() + timeout
-        while monotonic() < deadline:
-            phase = job.get_phase(update=True).strip().upper()
-            if phase == "COMPLETED":
-                return job.get_results()
-            if phase not in ("PENDING", "QUEUED", "EXECUTING"):
-                raise RuntimeError(
-                    f"Gaia job {job.jobid} ended in phase {phase} for query: "
-                    f"{query!r}"
-                )
-            sleep(poll_interval)
+        job = _launch_gaia_job(gaia, query, max_wait)
+        try:
+            result = _wait_for_gaia_job(job, timeout, max_wait, poll_interval)
+        except (RuntimeError, TimeoutError) as error:
+            raise type(error)(f"{error}, for query: {query!r}") from error
+        finally:
+            _remove_gaia_job(gaia, job)
+        if result is not None:
+            return result
         _logger.warning(
-            "Gaia job %s not finished after %s s (attempt %d of %d), "
-            "abandoning it: %r",
+            "Gaia job %s still executing after %s s (attempt %d of %d), "
+            "deleted it: %r",
             job.jobid,
             timeout,
             attempt,
@@ -195,8 +325,8 @@ def query_gaia(query, *, timeout=600.0, attempts=3, poll_interval=2.0):
             query,
         )
     raise TimeoutError(
-        f"Gaia query not finished in {attempts} attempts of {timeout} s: "
-        f"{query!r}"
+        f"Gaia query hung (executing over {timeout} s) in all {attempts} "
+        f"attempts: {query!r}"
     )
 
 

@@ -15,6 +15,13 @@ gaia_extinction_model = path.join(
     data_dir, "dustapprox", "oct2025_a0r0_gaia_dr3_kurucz_F99_teff_A0_R0.ecsv"
 )
 prsa_ebs = path.join(data_dir, "prsa_ebs.fits")
+# Gaia archive login: the user name on the first line, the password on the
+# second (astroquery's credentials file format). Kept outside the repository;
+# GAIA_CREDENTIALS overrides the default location. Without the file, queries
+# run anonymously.
+gaia_credentials = environ.get(
+    "GAIA_CREDENTIALS", path.expanduser("~/.gaia_credentials")
+)
 
 cache_db = path.join(data_dir, "mcmc_cache.sqlite")
 
