@@ -3,13 +3,14 @@ Local chains for small groups of walkers (step 3 of TEC-142).
 
 A small group whose walkers do not barely move (see postprocess.py) gets a
 chain of its own, with stretch moves only, started from its walkers'
-positions. If a local-chain position is typical of another large group
-(`find_leak()`), the group was not isolated: it leaked and is merged into
-that group, and the main chain stands. Otherwise, once converged, the
-local chain's samples describe the posterior in the group's region, for
-bridge sampling. Local chains are saved and resumed: reaching the step limit
-only pauses one (the group, and so the target, stay unresolved), since slow
-convergence says nothing about the region's mass.
+positions and confined to its region by the region rule (TEC-142,
+2026-12-02). Once converged, the local chain's samples follow the posterior
+restricted to the region, for bridge sampling, which sets the region's
+weight. Local chains are saved and resumed: reaching the step limit only
+pauses one (the group, and so the target, stay unresolved), since slow
+convergence says nothing about the region's mass. The leak test and the
+merging of small regions are kept but no longer used (`find_leak()`,
+`merge_small_regions()`).
 """
 
 from concurrent.futures import ProcessPoolExecutor
@@ -24,6 +25,7 @@ import h5py
 import numpy
 from scipy.sparse.csgraph import connected_components
 
+from group_convergence import get_quantities, test_group
 from hacked_emcee_hdf5_backend import HDFBackend
 from walker_distances import whiten
 
@@ -68,6 +70,73 @@ def check_likelihood(log_likelihood, positions, log_prob, pool, num_checks=5):
             f"{log_prob[indices]!r}: a different likelihood (code, cache "
             "rows or isochrone interpolation)."
         )
+
+
+class ConfinedLogProbability:
+    """
+    The posterior restricted to one region, for emcee's vectorized mode.
+
+    emcee calls it with all the proposals of a step at once, in the main
+    process, so the region rule (with its nearest-sample searches) is never
+    sent to the workers. Only the proposals in the region are evaluated, in
+    the pool; the others get -inf, so they are rejected and the chain
+    samples the posterior restricted to the region.
+    """
+
+    def __init__(self, log_probability, in_region, num_parameters, pool):
+        """
+        Set up the restricted posterior.
+
+        Args:
+            log_probability:    The function the main chain sampled (see
+                `MainChain.log_probability`): called with one position,
+                returns the log-probability followed by the blobs.
+
+            in_region:    Called with points (one per row), returns whether
+                each is in the region.
+
+            num_parameters(int):    The number of sampled parameters. The
+                position with all of them 0 is evaluated once, only to count
+                the blobs: those of a rejected proposal are never stored, so
+                NaN is enough.
+
+            pool:    Evaluates ``log_probability`` in parallel (``map()``).
+        """
+
+        self._log_probability = log_probability
+        self._in_region = in_region
+        self._pool = pool
+        self._outside = (-numpy.inf,) + (numpy.nan,) * (
+            len(log_probability(numpy.zeros(num_parameters))) - 1
+        )
+        self._num_proposals = 0
+        self._num_outside = 0
+
+    def __call__(self, positions):
+        """Return the log-probability and blobs of each position (a list)."""
+
+        positions = numpy.asarray(positions)
+        results = [self._outside] * len(positions)
+        inside = numpy.flatnonzero(self._in_region(positions))
+        for index, result in zip(
+            inside, self._pool.map(self._log_probability, positions[inside])
+        ):
+            results[index] = tuple(result)
+        self._num_proposals += len(positions)
+        self._num_outside += len(positions) - inside.size
+        return results
+
+    def get_outside_fraction(self):
+        """
+        Return the fraction of the points evaluated so far outside the region.
+
+        These are mostly proposals: how often the walkers are stopped by the
+        region's boundary. A large fraction means the region's boundary
+        matters to the chain (a separate region would rarely propose moves
+        across it).
+        """
+
+        return self._num_outside / max(self._num_proposals, 1)
 
 
 def get_starting_walkers(positions, num_walkers, rng, jitter=0.1):
@@ -226,20 +295,21 @@ def start_local_chain(group, log_likelihood, rng, config):
     return backend, walkers
 
 
-def run_local_chain(group, typical_regions, log_likelihood, config):
+def run_local_chain(group, in_region, log_likelihood, config):
     """
-    Run or resume one group's local chain; return its verdict.
+    Run or resume one group's local chain, confined to its region.
 
-    Runs blocks of ``config.local_chain_block`` steps until a position is
-    typical of another large group (verdict "leaked"), the second half of
-    the chain is at least ``config.local_chain_autocorr_factor`` integrated
-    autocorrelation times long ("converged", the second half are samples of
-    the group's region), or ``config.local_chain_max_steps`` steps were added
-    in this call ("unresolved": resumed next time). Every run first tests all
-    the saved steps against the current large groups, which change when the
-    main chain does (as do group numbers), so a chain with any verdict can
-    turn out to have leaked, and one that leaked only into large groups that
-    no longer exist is unfinished and resumed.
+    Runs blocks of ``config.local_chain_block`` steps until all quantiles of
+    all quantities converge after some start discard, by the same test as
+    for the large groups (`group_convergence.test_group()`, with all the
+    chain's walkers in the region): "converged", the steps after the discard
+    (stored with the chain) are samples of the posterior restricted to the
+    region. Or until ``config.local_chain_max_steps`` steps were added in
+    this call ("unresolved": resumed next time). A chain declared converged
+    by hand needs a discard set too. The chain is confined to the region
+    (`ConfinedLogProbability`), so it cannot leak; the fraction of points it
+    evaluated outside the region is recorded with it, as a diagnostic of how
+    much the boundary matters.
 
     Args:
         group(dict):    The group: its walkers ("walkers"), their positions
@@ -249,8 +319,8 @@ def run_local_chain(group, typical_regions, log_likelihood, config):
             ("chain_name") and the buffer of its unwritten steps
             ("unsaved_steps_fname").
 
-        typical_regions(dict):    The typical region of each large group,
-            indexed by group (see `get_typical_region()`).
+        in_region:    Called with points (one per row), returns whether each
+            is in the group's region.
 
         log_likelihood:    The function the main chain sampled (see
             `MainChain.log_probability`).
@@ -258,8 +328,7 @@ def run_local_chain(group, typical_regions, log_likelihood, config):
         config:    The command line configuration.
 
     Returns:
-        (str, int or None):
-            The verdict, and for "leaked" the large group entered.
+        str:    The verdict.
     """
 
     rng = numpy.random.default_rng(config.seed)
@@ -271,26 +340,16 @@ def run_local_chain(group, typical_regions, log_likelihood, config):
             log_likelihood, group["positions"], group["log_prob"], pool
         )
         backend, state = start_local_chain(group, log_likelihood, rng, config)
-        leaked_into = (
-            find_leak(backend.get_chain(), typical_regions)
-            if backend.iteration > 0
-            else None
-        )
-        if leaked_into is not None:
-            with h5py.File(group["fname"], "a") as local_file:
-                local_file[group["chain_name"]].attrs["verdict"] = "leaked"
-            return "leaked", leaked_into
-        if isinstance(state, str) and state != "leaked":
-            return state, None
         if isinstance(state, str):
-            # It stopped at a leak into large groups that no longer exist
-            # (the main chain changed), so it is unfinished.
-            state = None
+            return state
+        confined = ConfinedLogProbability(
+            log_likelihood, in_region, backend.shape[1], pool
+        )
         sampler = EnsembleSampler(
             *backend.shape,
-            log_likelihood,
+            confined,
             backend=backend,
-            pool=pool,
+            vectorize=True,
             moves=StretchMove(),
         )
         verdict = "unresolved"
@@ -299,33 +358,33 @@ def run_local_chain(group, typical_regions, log_likelihood, config):
         ):
             sampler.run_mcmc(state, config.local_chain_block)
             state = None
-            leaked_into = find_leak(
-                backend.get_chain(
-                    discard=backend.iteration - config.local_chain_block
-                ),
-                typical_regions,
+            # The same test as for the large groups, all walkers in the region.
+            convergence = test_group(
+                numpy.ones(backend.get_log_prob().shape, dtype=bool),
+                get_quantities(backend.get_blobs(), backend.get_log_prob()),
+                config.convergence_quantiles,
             )
-            if leaked_into is not None:
-                verdict = "leaked"
-                break
-            autocorr_time = backend.get_autocorr_time(
-                discard=backend.iteration // 2, tol=0
-            ).max()
+            num_converged = sum(test.mixing.mixed for test in convergence.tests)
             _logger.info(
-                "Local chain %s: %d steps, autocorrelation time %.0f.",
+                "Local chain %s: %d steps, %d of %d quantiles converged after "
+                "discarding %d steps, %.3f of the points evaluated outside the "
+                "region.",
                 repr(group["chain_name"]),
                 backend.iteration,
-                autocorr_time,
+                num_converged,
+                len(convergence.tests),
+                convergence.discard,
+                confined.get_outside_fraction(),
             )
-            if (
-                backend.iteration // 2
-                >= config.local_chain_autocorr_factor * autocorr_time
-            ):
+            if num_converged == len(convergence.tests):
                 verdict = "converged"
                 break
     with h5py.File(group["fname"], "a") as local_file:
-        local_file[group["chain_name"]].attrs["verdict"] = verdict
-    return verdict, leaked_into
+        chain_group = local_file[group["chain_name"]]
+        chain_group.attrs["verdict"] = verdict
+        chain_group.attrs["discard"] = convergence.discard
+        chain_group.attrs["outside_fraction"] = confined.get_outside_fraction()
+    return verdict
 
 
 def get_group_input(in_group, positions, log_prob, config):
@@ -488,14 +547,21 @@ def merge_small_regions(region_samples, labels, config):
     return merged_labels, merged_samples
 
 
-def resolve_small_groups(main_chain, labels, discarded, config):
+def resolve_small_groups(main_chain, labels, rule, config):
     """
-    Run the local chains of the small groups that are not discarded.
+    Run the local chains of the small regions, each confined to its region.
 
-    A group whose local chain leaked into a large group is merged into it:
-    it was not isolated, and the main chain's sampling there stands.
-    Confirmed small regions that are one basin are merged with each other
-    (`merge_small_regions()`).
+    Each small region is bridged like every other region, so a local chain
+    is needed only for samples of the posterior restricted to the region.
+    Leaks are no longer tested and nothing is merged (`find_leak()` and
+    `merge_small_regions()` are kept, unused): merging a small region into a
+    large group would take its share from the main chain, which does not mix
+    between them.
+
+    No mass can be estimated while a small region's local chain is
+    unresolved: its mass is unknown. Such a target fails here. Rerunning
+    resumes its local chains, or a local chain can be declared converged by
+    hand.
 
     Args:
         main_chain(MainChain):    The main chain's window and the function
@@ -504,85 +570,61 @@ def resolve_small_groups(main_chain, labels, discarded, config):
         labels(array):    The group of each position of
             ``main_chain.positions``, shape (steps, walkers).
 
-        discarded(set):    The discarded groups.
+        rule(RegionRule):    Assigns points to regions.
 
         config:    The command line configuration.
 
     Returns:
-        (array, dict, dict):
-            The group of each position with merged groups relabelled; the
-            verdict of each small group's local chain ("leaked",
-            "converged", "unresolved", or "declared converged" if set by
-            hand); and for each confirmed group ("converged" or "declared
-            converged") the samples of its region, the kept second half of
-            its local chain, in the form bridge sampling takes them (see
+        (dict, dict):
+            The verdict of each small region's local chain ("converged",
+            "unresolved", or "declared converged" if set by hand); and for
+            each the samples of its region, its local chain's steps after the
+            stored discard, in the form bridge sampling takes them (see
             `bridge_sampling.cross_fit_log_evidence()`): one row per sample
             of "positions", "log_prob" and "walkers" (the local chain's).
     """
 
-    num_walkers = [
-        (labels == group).any(axis=0).sum() for group in range(labels.max() + 1)
-    ]
-    small_groups = [
-        group
-        for group, count in enumerate(num_walkers)
-        if group not in discarded and count < config.group_min_large_walkers
-    ]
-    if not small_groups:
-        return labels, {}, {}
-    # Small groups have too few positions for a reliable covariance, so
-    # leaks are only detected into large groups.
-    typical_regions = {
-        group: get_typical_region(
-            main_chain.positions[labels == group], config.leak_percentile
-        )
-        for group, count in enumerate(num_walkers)
-        if count >= config.group_min_large_walkers
-    }
-    merged_labels = labels.copy()
     verdicts = {}
     region_samples = {}
-    for group in small_groups:
+    for group in rule.small_regions:
         group_input = get_group_input(
             labels == group, main_chain.positions, main_chain.log_prob, config
         )
-        verdicts[group], leaked_into = run_local_chain(
-            group_input, typical_regions, main_chain.log_probability, config
+        verdicts[group] = run_local_chain(
+            group_input,
+            lambda points, group=group: rule.classify(points) == group,
+            main_chain.log_probability,
+            config,
         )
         _logger.info(
-            "Group %d (walkers %s): local chain %s%s.",
+            "Group %d (walkers %s): local chain %s.",
             group,
             group_input["walkers"],
             verdicts[group],
-            "" if leaked_into is None else f" into group {leaked_into}",
         )
-        if leaked_into is not None:
-            merged_labels[labels == group] = leaked_into
         if verdicts[group] in ("converged", "declared converged"):
             local_chain = get_backend(group_input, read_only=True)
-            kept = local_chain.get_log_prob(discard=local_chain.iteration // 2)
+            with h5py.File(group_input["fname"], "r") as local_file:
+                discard = int(
+                    local_file[group_input["chain_name"]].attrs["discard"]
+                )
+            kept = local_chain.get_log_prob(discard=discard)
             region_samples[group] = {
-                "positions": local_chain.get_chain(
-                    discard=local_chain.iteration // 2
-                ).reshape(kept.size, -1),
+                "positions": local_chain.get_chain(discard=discard).reshape(
+                    kept.size, -1
+                ),
                 "log_prob": kept.flatten(),
                 "walkers": numpy.broadcast_to(
                     numpy.arange(kept.shape[1]), kept.shape
                 ).flatten(),
             }
-    if "unresolved" in verdicts.values():
-        _logger.warning(
-            "TIC %d is unresolved: the local chains of groups %s have not "
-            "converged; rerun to resume them.",
-            config.tic_id,
-            [
-                group
-                for group, verdict in verdicts.items()
-                if verdict == "unresolved"
-            ],
+    unresolved = sorted(
+        group for group, verdict in verdicts.items() if verdict == "unresolved"
+    )
+    if unresolved:
+        raise RuntimeError(
+            f"TIC {config.tic_id}: the local chains of groups {unresolved} "
+            "are unresolved, so no masses can be estimated; rerun to resume "
+            "them, or declare them converged."
         )
-    if len(region_samples) > 1:
-        merged_labels, region_samples = merge_small_regions(
-            region_samples, merged_labels, config
-        )
-    return merged_labels, verdicts, region_samples
+    return verdicts, region_samples

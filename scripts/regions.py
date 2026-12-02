@@ -1,19 +1,23 @@
 """
 The regions bridge sampling estimates the mass of (step 4 of TEC-142).
 
-The posterior is split into regions, one per large group (after merges)
-and one per confirmed small region, and their masses are estimated
-separately. Any partition gives the right total, provided one fixed rule
-assigns every point to at most one region, whatever its source: draws from
-the reference densities are classified by `RegionRule`. Chain samples need
-no classification: by construction the rule puts each of them in the
-region of its label.
+The posterior is split into regions, one per large group and one per small
+group that is not discarded, and their masses are estimated separately.
+Any partition gives the right total, provided one fixed rule assigns every
+point to at most one region, whatever its source: draws from the reference
+densities are classified by `RegionRule`, and so are the local chains'
+proposals, which it confines to their regions. Main-chain positions need no
+classification: by construction the rule puts each of them in the region of
+its label.
 
-The rule (TEC-142 comments of 2026-11-23 and 2026-11-24):
+The rule (TEC-142 comments of 2026-11-23, 2026-11-24 and 2026-12-02):
 
-1.  A point whose nearest pooled sample, in a confirmed small region's own
-    whitening, is one of that region's samples is in that region (ties
-    between small regions decided in the average of their metrics).
+1.  A point whose nearest main-chain position, among a small region's and
+    the large groups', in that small region's own whitening, is one of the
+    small region's is in that region (ties between small regions decided
+    in the average of their metrics). The small regions are defined by
+    their main-chain positions, not their local chains' samples, so the
+    rule exists before the local chains it confines.
 
 2.  Otherwise the kept 1a splits are replayed in order, giving the point's
     1a leaf. A leaf holding one large region gives that region; one holding
@@ -40,26 +44,31 @@ class RegionRule:
     Attributes:
         large_regions(list):    The large regions (group labels), sorted.
 
+        small_regions(list):    The small regions that are not discarded
+            (group labels), sorted.
+
         leaf_regions(dict):    The large regions each 1a leaf holds, sorted.
     """
 
-    def __init__(self, grouping, positions, small_samples):
+    def __init__(self, grouping, positions):
         """
         Prepare the rule for one target.
+
+        Small regions are defined by their main-chain positions, not by their
+        local chains' samples, so the rule exists before the local chains and
+        confines them (see `local_chain.ConfinedLogProbability`).
 
         Args:
             grouping(dict):    The grouping of the main chain's positions:
                 ``splits``, the record of the 1a splits tested (see
                 `walker_groups.find_groups()`); ``coarse_labels``, the
                 1a leaf of each position, shape (steps, walkers); ``labels``,
-                the group of each position after 1b, discards and merges;
-                and ``large_groups``, the labels of the large groups.
+                the group of each position after 1b; ``large_groups`` and
+                ``small_groups``, the labels of the large groups and of the
+                small groups that are not discarded.
 
             positions(array):    The main chain's positions, shape (steps,
                 walkers, parameters).
-
-            small_samples(dict):    The samples of each confirmed small
-                region (see `local_chain.resolve_small_groups()`).
         """
 
         if len(grouping["large_groups"]) == 0:
@@ -93,12 +102,16 @@ class RegionRule:
         self._searches = {}
         large_positions = positions[in_large]
         large_owners = grouping["labels"][in_large]
-        # Each confirmed small region's samples and whitening; searches for
+        # Each small region's main-chain positions and whitening; searches for
         # ties between small regions are registered when first needed.
-        self._small_regions = {
-            region: (samples["positions"], whiten(samples["positions"]))
-            for region, samples in small_samples.items()
-        }
+        self._small_regions = {}
+        for region in grouping["small_groups"]:
+            region_positions = positions[grouping["labels"] == region]
+            self._small_regions[int(region)] = (
+                region_positions,
+                whiten(region_positions),
+            )
+        self.small_regions = sorted(self._small_regions)
         for region, (samples, transform) in self._small_regions.items():
             self._search_specs["own", region] = (
                 samples,
@@ -172,8 +185,8 @@ class RegionRule:
         """
         Return the region of each point.
 
-        First the confirmed small regions claim the points nearest their
-        samples (`_claim_small()`). The others go through the replayed 1a
+        First the small regions claim the points nearest their main-chain
+        positions (`_claim_small()`). The others go through the replayed 1a
         splits (`get_leaves()`): a leaf holding one large region gives that
         region; one holding several gives the owner of the nearest of their
         samples, in the average of their own whitenings (each fitted to the
@@ -234,10 +247,10 @@ class RegionRule:
 
     def _claim_small(self, points):
         """
-        Return the confirmed small region claiming each point, or -1.
+        Return the small region claiming each point, or -1.
 
         Region k claims a point if, in k's whitening, the point's nearest
-        pooled sample (k's samples and the large groups') is one of k's.
+        main-chain position (k's and the large groups') is one of k's.
         The large groups' samples are first searched approximately (the one
         found is at most twice as far as the nearest): if it is closer than
         k's nearest, k does not claim the point; if it is more than twice as
@@ -384,61 +397,47 @@ class RegionRule:
         )
 
 
-def build_region_rule(main_chain, grouping, verdicts, small_samples, config):
+def build_region_rule(main_chain, grouping, config):
     """
     Return the rule assigning points to bridge-sampling regions (step 4).
 
-    No mass can be estimated while a small group that is not discarded has
-    an unresolved local chain: its region may be real, with unknown mass.
-    Such a target fails here. Rerunning resumes its local chains, or a
-    local chain can be declared converged by hand.
+    Built before the local chains, which it confines to their regions.
 
     Args:
         main_chain(MainChain):    The main chain.
 
         grouping(dict):    ``splits`` and ``coarse_labels`` from
             `walker_groups.find_groups()`, ``labels`` (the group of each
-            position after 1b and merges, see
-            `local_chain.resolve_small_groups()`) and ``discarded`` (the
-            discarded groups).
+            position after 1b) and ``discarded`` (the discarded groups).
 
-        verdicts(dict):    The verdict of each small group's local chain.
-
-        small_samples(dict):    The samples of each confirmed small region.
-
-        config:    The command line configuration (``tic_id`` and
-            ``group_min_large_walkers``).
+        config:    The command line configuration
+            (``group_min_large_walkers``).
 
     Returns:
         RegionRule:    The rule.
     """
 
-    unresolved = sorted(
-        group for group, verdict in verdicts.items() if verdict == "unresolved"
-    )
-    if unresolved:
-        raise RuntimeError(
-            f"TIC {config.tic_id}: the local chains of groups {unresolved} "
-            "are unresolved, so no masses can be estimated; rerun to resume "
-            "them, or declare them converged."
-        )
     labels = grouping["labels"]
-    large_groups = [
-        int(group)
-        for group in numpy.unique(labels)
-        if group not in grouping["discarded"]
-        and (labels == group).any(axis=0).sum()
-        >= config.group_min_large_walkers
-    ]
+    large_groups = []
+    small_groups = []
+    for group in numpy.unique(labels):
+        if group in grouping["discarded"]:
+            continue
+        if (labels == group).any(
+            axis=0
+        ).sum() >= config.group_min_large_walkers:
+            large_groups.append(int(group))
+        else:
+            small_groups.append(int(group))
     rule = RegionRule(
         {
             "splits": grouping["splits"],
             "coarse_labels": grouping["coarse_labels"],
             "labels": labels,
             "large_groups": large_groups,
+            "small_groups": small_groups,
         },
         main_chain.positions,
-        small_samples,
     )
     for region in large_groups:
         here = labels == region
@@ -454,11 +453,12 @@ def build_region_rule(main_chain, grouping, verdicts, small_samples, config):
                 if region in regions
             ],
         )
-    for region, samples in small_samples.items():
+    for region in small_groups:
+        here = labels == region
         _logger.info(
-            "Region %d (small): %d local-chain samples from %d walkers.",
+            "Region %d (small): %.4f of positions, %d walkers ever.",
             region,
-            samples["positions"].shape[0],
-            numpy.unique(samples["walkers"]).size,
+            here.mean(),
+            here.any(axis=0).sum(),
         )
     return rule

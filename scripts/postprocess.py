@@ -163,8 +163,7 @@ def parse_command_line():
         "--local-chain-block",
         type=int,
         default=500,
-        help="Local chains run this many steps between leak and "
-        "convergence checks.",
+        help="Local chains run this many steps between convergence checks.",
     )
     parser.add_argument(
         "--local-chain-max-steps",
@@ -174,19 +173,14 @@ def parse_command_line():
         "an unconverged one is resumed by the next run.",
     )
     parser.add_argument(
-        "--local-chain-autocorr-factor",
-        type=float,
-        default=50.0,
-        help="A local chain has converged when its second half is at least "
-        "this many integrated autocorrelation times long.",
-    )
-    parser.add_argument(
         "--leak-percentile",
         type=float,
         default=99.9,
-        help="A local chain has leaked into a large group if any of its "
-        "positions is within this percentile of the group's own squared "
-        "distances from its mean (whitened by the group's covariance).",
+        help="Not used at present (local chains are confined to their "
+        "regions). A local chain would have leaked into a large group if any "
+        "of its positions is within this percentile of the group's own "
+        "squared distances from its mean (whitened by the group's "
+        "covariance).",
     )
     parser.add_argument(
         "--bridge-max-components",
@@ -596,11 +590,6 @@ def main(config, main_chain=None):
             / numpy.median(move_rates),
             ": discarded" if group in discarded else "",
         )
-    verdicts, small_samples = {}, {}
-    if config.local_chains:
-        labels, verdicts, small_samples = resolve_small_groups(
-            main_chain, labels, discarded, config
-        )
     if config.corner_plot_fname is not None:
         plot_main_chain(main_chain, labels, discarded, config)
     if not config.local_chains:
@@ -613,10 +602,9 @@ def main(config, main_chain=None):
             "labels": labels,
             "discarded": discarded,
         },
-        verdicts,
-        small_samples,
         config,
     )
+    small_samples = resolve_small_groups(main_chain, labels, rule, config)[1]
     masses = estimate_region_masses(
         main_chain, rule, labels, small_samples, config
     )

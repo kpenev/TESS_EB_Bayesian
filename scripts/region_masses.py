@@ -111,8 +111,8 @@ def get_chain_region(main_chain, labels, region):
     Args:
         main_chain(MainChain):    The main chain.
 
-        labels(array):    The group of each of its positions after merges,
-            shape (steps, walkers).
+        labels(array):    The group of each of its positions, shape (steps,
+            walkers).
 
         region(int):    The region (group label).
 
@@ -272,7 +272,7 @@ def estimate_region_masses(main_chain, rule, labels, small_samples, config):
     Return the mass of each of a target's regions (step 4 of TEC-142).
 
     A large region's samples are the main-chain positions with its label; a
-    confirmed small region's are its local chain's kept samples. The stuck
+    small region's are its confined local chain's kept samples. The stuck
     walkers of small regions and the discarded groups are samples of no
     region. A target with a single region needs no bridge: its weight is 1.
 
@@ -282,11 +282,11 @@ def estimate_region_masses(main_chain, rule, labels, small_samples, config):
 
         rule(RegionRule):    Assigns points to regions.
 
-        labels(array):    The group of each main-chain position after
-            merges, shape (steps, walkers).
+        labels(array):    The group of each main-chain position, shape
+            (steps, walkers).
 
-        small_samples(dict):    The samples of each confirmed small region
-            (see `local_chain.resolve_small_groups()`).
+        small_samples(dict):    The samples of each small region (see
+            `local_chain.resolve_small_groups()`).
 
         config:    The command line configuration (see
             `cross_fit_regions()`).
