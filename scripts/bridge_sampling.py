@@ -12,6 +12,7 @@ rule for the draws is to come.
 """
 
 from collections import namedtuple
+from hashlib import sha1
 import logging
 
 import numpy
@@ -50,6 +51,43 @@ class ReferenceDensity:
         self._mean = mean
         self._scale = scale
         self._log_jacobian = numpy.log(scale).sum()
+
+    # The arrays that define a density, for saving it.
+    _mixture_arrays = ("weights_", "means_", "covariances_")
+
+    def get_arrays(self):
+        """Return the arrays from which `from_arrays()` rebuilds the density."""
+
+        arrays = {
+            name.rstrip("_"): getattr(self.mixture, name)
+            for name in self._mixture_arrays
+        }
+        arrays.update(mean=self._mean, scale=self._scale)
+        return arrays
+
+    @classmethod
+    def from_arrays(cls, arrays):
+        """
+        Rebuild a density from the arrays `get_arrays()` returned.
+
+        The log-density is the same to rounding as that of the fitted
+        mixture (sklearn's precision factors are recomputed from the
+        covariances).
+        """
+
+        mixture = GaussianMixture(
+            n_components=len(arrays["weights"]), covariance_type="full"
+        )
+        for name in cls._mixture_arrays:
+            setattr(mixture, name, numpy.asarray(arrays[name.rstrip("_")]))
+        mixture.precisions_cholesky_ = numpy.linalg.cholesky(
+            numpy.linalg.inv(mixture.covariances_)
+        )
+        return cls(
+            mixture,
+            numpy.asarray(arrays["mean"]),
+            numpy.asarray(arrays["scale"]),
+        )
 
     @property
     def num_components(self):
@@ -534,7 +572,36 @@ CrossFitEstimate = namedtuple(
 )
 
 
-def bridge_half(fit, bridge, evaluate_draws, rng, config):
+def get_fingerprint(fit, bridge, config):
+    """
+    Return what a stored reference density and its draws depend on.
+
+    The samples it was fitted to and chosen on, and the options of the fit.
+    A stored density with another fingerprint is not used: the chain or the
+    grouping changed since, or the options did.
+    """
+
+    digest = sha1()
+    for points in (fit["positions"], bridge["positions"]):
+        digest.update(numpy.ascontiguousarray(points).tobytes())
+    digest.update(
+        repr(
+            [
+                getattr(config, name)
+                for name in (
+                    "bridge_max_components",
+                    "bridge_mixture_inits",
+                    "bridge_mixture_max_iterations",
+                    "bridge_samples_per_parameter",
+                    "bridge_noise_factor",
+                )
+            ]
+        ).encode()
+    )
+    return digest.hexdigest()
+
+
+def bridge_half(fit, bridge, evaluate_draws, store, config):
     """
     Return one cross-fit half's bridge estimate of a region's log evidence.
 
@@ -543,6 +610,11 @@ def bridge_half(fit, bridge, evaluate_draws, rng, config):
     uses ``bridge``'s samples with draws from that density. K_max follows
     from ``fit``'s effective size: the smallest over parameters of the
     batch-means effective size (`get_batch_mean()`).
+
+    The density and the draws are kept by ``store``, so a rerun reuses them
+    and more batches of draws can be added later. A density fitted to other
+    samples or with other options (see `get_fingerprint()`) is fitted again,
+    with new draws.
 
     Args:
         fit(dict):    The samples the density is fitted to: their positions
@@ -555,10 +627,16 @@ def bridge_half(fit, bridge, evaluate_draws, rng, config):
             posterior's log-probability at each, as the chain stored it,
             -inf where the region rule assigns the draw to another region.
 
-        rng(numpy.random.Generator):    Seeds the fits and the draws.
+        store:    Keeps this half's density and draws: ``load_density()``
+            (given a fingerprint, the density or None), ``save_density()``
+            (density and fingerprint; drops any draws), ``load_batches()``
+            (log q - log g at the draws of each saved batch),
+            ``save_batch()``, ``num_batches`` (how many batches to have)
+            and ``get_rng()`` (given a purpose and a batch, the generator
+            seeding it).
 
         config:    The command line configuration (the ``bridge_*``
-            options).
+            options; ``bridge_draws`` is the size of each batch).
 
     Returns:
         (BridgeEstimate, int):
@@ -566,24 +644,38 @@ def bridge_half(fit, bridge, evaluate_draws, rng, config):
             density's number of components.
     """
 
-    effective_size = get_batch_mean(
-        fit["positions"].T, fit["walkers"]
-    ).effective_size.min()
-    density = fit_reference_density(
-        fit["positions"], bridge, effective_size, rng, config
-    )[0]
-    draws = density.draw(config.bridge_draws, rng)
+    fingerprint = get_fingerprint(fit, bridge, config)
+    density = store.load_density(fingerprint)
+    if density is None:
+        effective_size = get_batch_mean(
+            fit["positions"].T, fit["walkers"]
+        ).effective_size.min()
+        density = fit_reference_density(
+            fit["positions"],
+            bridge,
+            effective_size,
+            store.get_rng("fit", 0),
+            config,
+        )[0]
+        store.save_density(density, fingerprint)
+    batches = store.load_batches()
+    while len(batches) < store.num_batches:
+        draws = density.draw(
+            config.bridge_draws, store.get_rng("draws", len(batches))
+        )
+        batches.append(evaluate_draws(draws) - density.log_density(draws))
+        store.save_batch(batches[-1])
     return (
         estimate_log_evidence(
             bridge["log_prob"] - density.log_density(bridge["positions"]),
             bridge["walkers"],
-            evaluate_draws(draws) - density.log_density(draws),
+            numpy.concatenate(batches),
         ),
         density.num_components,
     )
 
 
-def cross_fit_log_evidence(region, evaluate_draws, rng, config):
+def cross_fit_log_evidence(region, evaluate_draws, store, config):
     """
     Return a region's log evidence, cross-fitted over two walker sets.
 
@@ -605,8 +697,10 @@ def cross_fit_log_evidence(region, evaluate_draws, rng, config):
 
         evaluate_draws:    See `bridge_half()`.
 
-        rng(numpy.random.Generator):    Splits the walkers, seeds the fits
-            and the draws.
+        store:    Keeps the region's densities and draws: ``half()`` (given
+            0 or 1, the store of the half whose density is fitted to set A
+            or B, see `bridge_half()`) and ``get_rng()`` (given a purpose
+            and 0, the generator splitting the walkers).
 
         config:    The command line configuration (the ``bridge_*``
             options).
@@ -629,7 +723,9 @@ def cross_fit_log_evidence(region, evaluate_draws, rng, config):
         )
     in_first = numpy.isin(
         region["walkers"],
-        rng.permutation(walker_ids)[: walker_ids.size // 2],
+        store.get_rng("split", 0).permutation(walker_ids)[
+            : walker_ids.size // 2
+        ],
     )
     first, second = (
         {
@@ -639,8 +735,8 @@ def cross_fit_log_evidence(region, evaluate_draws, rng, config):
         for selection in (in_first, ~in_first)
     )
     halves = [
-        bridge_half(first, second, evaluate_draws, rng, config),
-        bridge_half(second, first, evaluate_draws, rng, config),
+        bridge_half(first, second, evaluate_draws, store.half(0), config),
+        bridge_half(second, first, evaluate_draws, store.half(1), config),
     ]
     for (estimate, num_components), name in zip(halves, "BA"):
         _logger.info(

@@ -12,12 +12,14 @@ from collections import namedtuple
 from concurrent.futures import ProcessPoolExecutor
 from functools import partial
 import logging
+from os import makedirs, path
 
 import numpy
 from scipy.special import logsumexp
 
 from bridge_sampling import cross_fit_log_evidence
 from local_chain import check_likelihood
+from postprocess_results import RegionDraws
 
 _logger = logging.getLogger(__name__)
 
@@ -169,14 +171,16 @@ def cross_fit_regions(main_chain, rule, regions, config):
             takes them (see `get_chain_region()`).
 
         config:    The command line configuration (``seed``,
-            ``num_parallel``, ``worker_max_tasks`` and the ``bridge_*``
+            ``num_parallel``, ``worker_max_tasks``,
+            ``postprocess_fname_pattern``, ``tic_id`` and the ``bridge_*``
             options).
 
     Returns:
         dict:    The `bridge_sampling.CrossFitEstimate` of each region.
     """
 
-    rng = numpy.random.default_rng(config.seed)
+    fname = config.postprocess_fname_pattern.format(tic_id=config.tic_id)
+    makedirs(path.dirname(fname) or ".", exist_ok=True)
     with ProcessPoolExecutor(
         max_workers=config.num_parallel,
         max_tasks_per_child=config.worker_max_tasks,
@@ -203,7 +207,7 @@ def cross_fit_regions(main_chain, rule, regions, config):
                     rule=rule,
                     evaluate=evaluate,
                 ),
-                rng,
+                RegionDraws(fname, region, config.seed, num_batches=1),
                 config,
             )
     return estimates
