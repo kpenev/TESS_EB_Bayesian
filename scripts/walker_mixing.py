@@ -382,10 +382,14 @@ class GroupSteps:
         """
         Test if walkers mix in a property after the discard.
 
-        They do if the burn-in fitted to the steps is at most the discard, and
-        the steps do not drift (see `get_drift()`): the fit assumes move
-        probabilities that do not change with time. The steps must also be at
-        least as many as the discard (see `scan_discards()`).
+        They do if the burn-in fitted to the steps is at most the discard,
+        the walkers ever in the group have, on average, at least as many
+        steps left in it as that burn-in (a burn-in fitted to fewer steps
+        than itself comes out too short when they miss the slowest
+        relaxation), and the steps do not drift (see `get_drift()`): the fit
+        assumes move probabilities that do not change with time. Whether the
+        steps left are enough for the errors needed is decided elsewhere
+        (stage C of TEC-142).
 
         Args:
             indicator(array):    See `get_states()`.
@@ -403,7 +407,7 @@ class GroupSteps:
         fit = self.get_fit(indicator)
         drift, drift_error = self.get_drift(indicator, fit)
         mixed = bool(
-            fit.get_burn_in() <= self.discard
+            fit.get_burn_in() <= min(self.discard, self.mean_steps)
             and (fit.first_order or not require_first_order)
             and abs(drift) < max_drift * drift_error
         )
@@ -414,12 +418,13 @@ class GroupSteps:
 
 def scan_discards(in_group, discard_step=0.02):
     """
-    Discard more and more steps from the start until too few are left.
+    Discard more and more steps from the start, over the whole window.
 
-    Too few means that the walkers ever in the group have, on average, fewer
-    steps left in it than were discarded. The same steps are discarded for all
-    walkers: discarding instead each walker's own first steps in the group
-    would remove those after late entries but keep those before exits.
+    Whether enough steps are left after a discard depends on the property
+    tested (see `GroupSteps.test_mixing()`), so the scan only stops when no
+    walker has any step left in the group. The same steps are discarded for
+    all walkers: discarding instead each walker's own first steps in the
+    group would remove those after late entries but keep those before exits.
 
     Args:
         in_group(array):    Whether each position is in the group, shape
@@ -434,10 +439,9 @@ def scan_discards(in_group, discard_step=0.02):
     """
 
     step = max(int(discard_step * in_group.shape[0]), 1)
-    # The discard and the steps left after it cannot both exceed half.
-    for discard in range(0, in_group.shape[0] // 2 + 1, step):
+    for discard in range(0, in_group.shape[0], step):
         steps = GroupSteps(in_group, discard)
-        if steps.mean_steps < discard:
+        if steps.max_steps == 0:
             return
         yield steps
 
