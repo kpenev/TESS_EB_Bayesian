@@ -247,12 +247,13 @@ def parse_command_line():
         "weights, is at most this.",
     )
     parser.add_argument(
-        "--local-chain-fname-pattern",
+        "--postprocess-fname-pattern",
         default=path.join(
-            results_dir, "local_chains", "tess{tic_id:d}_walkers{walkers}.h5"
+            results_dir, "postprocess", "tess{tic_id:d}_postprocess.h5"
         ),
-        help="The local chain files, with ``{tic_id}`` and ``{walkers}`` "
-        "(the group's walkers joined by '-') substituted.",
+        help="The post-processing file, with ``{tic_id}`` substituted. It "
+        "holds the local chains, resumed from it on a rerun, and the results; "
+        "it is updated in place, never recreated.",
     )
     parser.add_argument(
         "--num-parallel",

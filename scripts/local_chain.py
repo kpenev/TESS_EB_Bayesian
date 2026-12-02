@@ -13,6 +13,7 @@ convergence says nothing about the region's mass.
 """
 
 from concurrent.futures import ProcessPoolExecutor
+from hashlib import sha1
 from os import makedirs, path
 import logging
 
@@ -31,8 +32,12 @@ _git_hash = str(
     git.repo.Repo(path.dirname(path.dirname(path.abspath(__file__)))).commit()
 )
 
-# The group of each local chain file holding the chain (and its verdict).
-_chain_name = "local"
+# The HDF5 group of the post-processing file holding the local chains, each in
+# a group of its own (with its verdict and provenance).
+_chains_group = "local_chains"
+# The longest file name most file systems allow (bytes); HDF5 group names
+# have no such limit.
+_max_fname_length = 255
 
 
 def check_likelihood(log_likelihood, positions, log_prob, pool, num_checks=5):
@@ -192,13 +197,13 @@ def start_local_chain(group, log_likelihood, rng, config):
     """
 
     makedirs(path.dirname(group["fname"]) or ".", exist_ok=True)
-    backend = HDFBackend(group["fname"], name=_chain_name)
+    backend = get_backend(group)
     if backend.initialized and backend.iteration > 0:
         with h5py.File(group["fname"], "r") as local_file:
-            verdict = local_file[_chain_name].attrs["verdict"]
+            verdict = local_file[group["chain_name"]].attrs["verdict"]
         _logger.info(
             "Local chain %s has %d steps: %s.",
-            repr(group["fname"]),
+            repr(group["chain_name"]),
             backend.iteration,
             verdict,
         )
@@ -208,17 +213,16 @@ def start_local_chain(group, log_likelihood, rng, config):
     )
     backend.reset(*walkers.shape)
     with h5py.File(group["fname"], "a") as local_file:
-        local_file.attrs["TICID"] = config.tic_id
-        local_file.attrs["GitHash"] = _git_hash
-        local_file.attrs["IsochroneInterpolation"] = (
+        chain_group = local_file[group["chain_name"]]
+        chain_group.attrs["TICID"] = config.tic_id
+        chain_group.attrs["GitHash"] = _git_hash
+        chain_group.attrs["IsochroneInterpolation"] = (
             log_likelihood.isochrone_interpolation
         )
-        local_file.attrs["Walkers"] = group["walkers"]
-        local_file.attrs["BurnIn"] = config.burn_in
-        local_file[_chain_name].attrs["verdict"] = "unresolved"
-        local_file[_chain_name].create_dataset(
-            "starting_positions", data=walkers
-        )
+        chain_group.attrs["Walkers"] = group["walkers"]
+        chain_group.attrs["BurnIn"] = config.burn_in
+        chain_group.attrs["verdict"] = "unresolved"
+        chain_group.create_dataset("starting_positions", data=walkers)
     return backend, walkers
 
 
@@ -240,7 +244,10 @@ def run_local_chain(group, typical_regions, log_likelihood, config):
     Args:
         group(dict):    The group: its walkers ("walkers"), their positions
             in it ("positions", one per row) and the stored log-probabilities
-            there ("log_prob"), and the local chain's file name ("fname").
+            there ("log_prob"), and where its local chain is: the
+            post-processing file ("fname"), the chain's HDF5 group in it
+            ("chain_name") and the buffer of its unwritten steps
+            ("unsaved_steps_fname").
 
         typical_regions(dict):    The typical region of each large group,
             indexed by group (see `get_typical_region()`).
@@ -271,7 +278,7 @@ def run_local_chain(group, typical_regions, log_likelihood, config):
         )
         if leaked_into is not None:
             with h5py.File(group["fname"], "a") as local_file:
-                local_file[_chain_name].attrs["verdict"] = "leaked"
+                local_file[group["chain_name"]].attrs["verdict"] = "leaked"
             return "leaked", leaked_into
         if isinstance(state, str) and state != "leaked":
             return state, None
@@ -306,7 +313,7 @@ def run_local_chain(group, typical_regions, log_likelihood, config):
             ).max()
             _logger.info(
                 "Local chain %s: %d steps, autocorrelation time %.0f.",
-                repr(group["fname"]),
+                repr(group["chain_name"]),
                 backend.iteration,
                 autocorr_time,
             )
@@ -317,7 +324,7 @@ def run_local_chain(group, typical_regions, log_likelihood, config):
                 verdict = "converged"
                 break
     with h5py.File(group["fname"], "a") as local_file:
-        local_file[_chain_name].attrs["verdict"] = verdict
+        local_file[group["chain_name"]].attrs["verdict"] = verdict
     return verdict, leaked_into
 
 
@@ -342,15 +349,48 @@ def get_group_input(in_group, positions, log_prob, config):
     """
 
     walkers = numpy.flatnonzero(in_group.any(axis=0)).tolist()
+    fname = config.postprocess_fname_pattern.format(tic_id=config.tic_id)
+    # Grouping is deterministic, so the same walkers (all ever in the group)
+    # give the same name on a rerun, and the chain is resumed.
+    chain_name = "walkers" + "-".join(str(walker) for walker in walkers)
+    unsaved_steps_fname = (
+        f"{path.splitext(fname)[0]}.{_chains_group}.{chain_name}"
+        ".unsaved_steps"
+    )
+    if len(path.basename(unsaved_steps_fname)) > _max_fname_length:
+        unsaved_steps_fname = (
+            f"{path.splitext(fname)[0]}.{_chains_group}.walkers"
+            f"{sha1(chain_name.encode()).hexdigest()}.unsaved_steps"
+        )
     return {
         "walkers": walkers,
         "positions": positions[in_group],
         "log_prob": log_prob[in_group],
-        "fname": config.local_chain_fname_pattern.format(
-            tic_id=config.tic_id,
-            walkers="-".join(str(walker) for walker in walkers),
-        ),
+        "fname": fname,
+        "chain_name": f"{_chains_group}/{chain_name}",
+        "unsaved_steps_fname": unsaved_steps_fname,
     }
+
+
+def get_backend(group, read_only=False):
+    """
+    Return the backend of a group's local chain.
+
+    Args:
+        group(dict):    See `run_local_chain()`.
+
+        read_only(bool):    Whether to open it read only.
+
+    Returns:
+        HDFBackend:    The backend.
+    """
+
+    return HDFBackend(
+        group["fname"],
+        name=group["chain_name"],
+        read_only=read_only,
+        unsaved_steps_fname=group["unsaved_steps_fname"],
+    )
 
 
 def pool_samples(samples):
@@ -519,9 +559,7 @@ def resolve_small_groups(main_chain, labels, discarded, config):
         if leaked_into is not None:
             merged_labels[labels == group] = leaked_into
         if verdicts[group] in ("converged", "declared converged"):
-            local_chain = HDFBackend(
-                group_input["fname"], name=_chain_name, read_only=True
-            )
+            local_chain = get_backend(group_input, read_only=True)
             kept = local_chain.get_log_prob(discard=local_chain.iteration // 2)
             region_samples[group] = {
                 "positions": local_chain.get_chain(

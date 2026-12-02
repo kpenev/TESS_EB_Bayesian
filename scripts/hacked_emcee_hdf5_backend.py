@@ -253,6 +253,7 @@ class HDFBackend(Backend):
         *,
         flush_steps=100,
         flush_seconds=600.0,
+        unsaved_steps_fname=None,
     ):
         """
         Open (and if writable, check and repair) the given samples file.
@@ -263,6 +264,11 @@ class HDFBackend(Backend):
 
             flush_seconds(float):    Write buffered steps to the HDF5 file
                 after this many seconds, even if fewer than ``flush_steps``.
+
+            unsaved_steps_fname(str or None):    The buffer of steps not yet
+                written to the HDF5 file. Each chain needs its own, so it
+                must be given when one file holds several chains. None uses
+                ``<filename without extension>.unsaved_steps``.
 
         See the class docstring for the other arguments.
         """
@@ -287,6 +293,8 @@ class HDFBackend(Backend):
         self._last_flush = monotonic()
         self.unsaved_steps_fname = (
             os.path.splitext(filename)[0] + ".unsaved_steps"
+            if unsaved_steps_fname is None
+            else unsaved_steps_fname
         )
         if not read_only:
             if os.path.exists(filename):
