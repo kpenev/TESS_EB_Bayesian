@@ -146,6 +146,9 @@ def write_samples_file(fname, tic_id, samples, log_prob, log_likelihood):
         ),
         numpy.ones(len(samples), dtype=bool),
     )
+    # save_step only buffers the step; write it to the HDF5 file, which is
+    # read back for plotting.
+    backend.flush()
     with h5py.File(fname, "a") as samples_file:
         samples_file.attrs["TICID"] = tic_id
         # Likelihoods rebuilt for this file use the same interpolation.
