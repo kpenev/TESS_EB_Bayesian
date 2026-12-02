@@ -49,28 +49,28 @@ Attributes:
 """
 
 
-def get_quantities(main_chain, config):
+def get_quantities(blobs, log_prob):
     """
-    Return the quantities whose convergence is tested.
+    Return the quantities whose convergence is tested, for any chain.
 
     These are the same as in the convergence plots
-    (``bui/select_ticids/plots.py``). The eccentricity and argument of
-    periapsis are replaced by e cos w and e sin w, because w jumps at
-    +-180 degrees and means nothing for circular orbits.
+    (``bui/select_ticids/plots.py``), with the log-probability added: it
+    enters the bridge's estimate of a region's mass directly, and depends on
+    parameters the others do not. The eccentricity and argument of periapsis
+    are replaced by e cos w and e sin w, because w jumps at +-180 degrees and
+    means nothing for circular orbits.
 
     Args:
-        main_chain(MainChain):    The main chain.
+        blobs(array):    The chain's blobs (the physical parameters, in the
+            order of `SampleParams`), shape (steps, walkers, parameters).
 
-        config:    The command line configuration (``burn_in`` and ``thin``).
+        log_prob(array):    The chain's log-probabilities, shape (steps,
+            walkers).
 
     Returns:
-        dict:    The value at each of the main chain's positions, shape
-        (steps, walkers), of each quantity.
+        dict:    The value at each of the chain's positions, shape (steps,
+        walkers), of each quantity.
     """
-
-    blobs = main_chain.backend.get_blobs(
-        discard=config.burn_in, thin=config.thin
-    )
 
     def get_blob(name):
         """Return the values of one sampling parameter."""
@@ -92,6 +92,7 @@ def get_quantities(main_chain, config):
     }
     quantities["ecosw"] = get_blob("ecc") * numpy.cos(periapsis)
     quantities["esinw"] = get_blob("ecc") * numpy.sin(periapsis)
+    quantities["log_prob"] = log_prob
     return quantities
 
 
@@ -183,7 +184,10 @@ def test_groups(main_chain, labels, masses, config):
             ``config.convergence_max_error``.
     """
 
-    quantities = get_quantities(main_chain, config)
+    quantities = get_quantities(
+        main_chain.backend.get_blobs(discard=config.burn_in, thin=config.thin),
+        main_chain.log_prob,
+    )
     groups = {}
     for group in masses:
         groups[group] = test_group(
