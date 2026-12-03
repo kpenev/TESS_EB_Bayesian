@@ -602,9 +602,9 @@ def get_budget_regions(main_chain, labels, rule, results, config):
     return regions
 
 
-def get_target_budget(main_chain, labels, rule, masses, config):
+def get_target_budget(main_chain, labels, rule, results, config):
     """
-    Test the large groups and return the error budget (TEC-142 stage C).
+    Return and log the error budget of the combined posterior (stage C).
 
     Args:
         main_chain(MainChain):    The main chain.
@@ -613,31 +613,22 @@ def get_target_budget(main_chain, labels, rule, masses, config):
 
         rule(RegionRule):    Assigns points to regions.
 
-        masses(dict):    The mass of each region (see
-            `region_masses.estimate_region_masses()`).
+        results((dict, dict, dict)):    See `get_budget_regions()`.
 
         config:    The command line configuration.
 
     Returns:
-        (dict, list):    The convergence of each large group (see
-        `group_convergence.test_groups()`) and the error budget of the
-        combined posterior (see `error_budget.get_budget()`), which is also
-        logged.
+        list:    See `error_budget.get_budget()`.
     """
 
-    groups, quantities = test_groups(
-        main_chain, labels, rule.large_regions, config
-    )
     budget = get_budget(
-        get_budget_regions(
-            main_chain, labels, rule, (masses, groups, quantities), config
-        ),
+        get_budget_regions(main_chain, labels, rule, results, config),
         config.convergence_quantiles,
         config.convergence_max_error,
         rule.small_regions,
     )
     log_budget(budget, config.tic_id)
-    return groups, budget
+    return budget
 
 
 def save_results(main_chain, labels, rule, results, config):
@@ -782,11 +773,26 @@ def main(config, main_chain=None):
         config,
     )
     small_samples = resolve_small_groups(main_chain, labels, rule, config)[1]
+    convergence = test_groups(main_chain, labels, rule.large_regions, config)
     masses = estimate_region_masses(
-        main_chain, rule, labels, small_samples, config
+        main_chain,
+        rule,
+        (
+            labels,
+            {
+                region: result.discard
+                for region, result in convergence[0].items()
+            },
+        ),
+        small_samples,
+        config,
     )
-    groups, budget = get_target_budget(main_chain, labels, rule, masses, config)
-    save_results(main_chain, labels, rule, (masses, groups, budget), config)
+    budget = get_target_budget(
+        main_chain, labels, rule, (masses, *convergence), config
+    )
+    save_results(
+        main_chain, labels, rule, (masses, convergence[0], budget), config
+    )
     return rule, masses, budget
 
 

@@ -104,7 +104,7 @@ def evaluate_in_region(draws, region, rule, evaluate):
     return log_prob
 
 
-def get_chain_region(main_chain, labels, region):
+def get_chain_region(main_chain, labels, region, discard):
     """
     Return a large region's main-chain samples, as bridge sampling takes them.
 
@@ -116,12 +116,16 @@ def get_chain_region(main_chain, labels, region):
 
         region(int):    The region (group label).
 
+        discard(int):    The region's start discard: its positions in the
+            first this many (thinned) steps are not samples.
+
     Returns:
         dict:    One row per sample of "positions", "log_prob" (as the
             chain stored it) and "walkers".
     """
 
     in_region = labels == region
+    in_region[:discard] = False
     return {
         "positions": main_chain.positions[in_region],
         "log_prob": main_chain.log_prob[in_region],
@@ -267,11 +271,14 @@ def combine_estimates(estimates, chain_fractions):
     return masses
 
 
-def estimate_region_masses(main_chain, rule, labels, small_samples, config):
+def estimate_region_masses(
+    main_chain, rule, chain_labels, small_samples, config
+):
     """
     Return the mass of each of a target's regions (step 4 of TEC-142).
 
-    A large region's samples are the main-chain positions with its label; a
+    A large region's samples are the main-chain positions with its label
+    after its start discard (TEC-142 comment of 2026-12-02 on the discards); a
     small region's are its confined local chain's kept samples. The stuck
     walkers of small regions and the discarded groups are samples of no
     region. A target with a single region needs no bridge: its weight is 1.
@@ -282,8 +289,10 @@ def estimate_region_masses(main_chain, rule, labels, small_samples, config):
 
         rule(RegionRule):    Assigns points to regions.
 
-        labels(array):    The group of each main-chain position, shape
-            (steps, walkers).
+        chain_labels((array, dict)):    The group of each main-chain
+            position, shape (steps, walkers), and the start discard of each
+            large region in (thinned) steps (see
+            `group_convergence.test_groups()`).
 
         small_samples(dict):    The samples of each small region (see
             `local_chain.resolve_small_groups()`).
@@ -299,8 +308,9 @@ def estimate_region_masses(main_chain, rule, labels, small_samples, config):
             the main chain mixed).
     """
 
+    labels, discards = chain_labels
     regions = {
-        region: get_chain_region(main_chain, labels, region)
+        region: get_chain_region(main_chain, labels, region, discards[region])
         for region in rule.large_regions
     }
     regions.update(small_samples)
