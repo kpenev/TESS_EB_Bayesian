@@ -151,6 +151,19 @@ _convergence_dtype = numpy.dtype(
     ]
 )
 
+# The columns of the combined posterior's error budget (stage C).
+_quantiles_dtype = numpy.dtype(
+    [
+        ("quantity", "S32"),
+        ("level", float),
+        ("value", float),
+        ("error", float),
+        ("error_upper", float),
+        ("error_unlimited", float),
+        ("converged", bool),
+    ]
+)
+
 
 def get_error_parts(estimate):
     """
@@ -176,9 +189,34 @@ def get_error_parts(estimate):
     }
 
 
-def write_results(fname, provenance, labels, regions):
+def get_log_z_errors(estimate):
     """
-    Write a target's post-processing results (TEC-142 stage B).
+    Return the error of a region's log evidence by bound and by part.
+
+    Args:
+        estimate(CrossFitEstimate or None):    The region's bridge estimate,
+            None for a target with a single region (weight 1, no error).
+
+    Returns:
+        dict:    ``lower``, ``upper``, ``draws``, ``samples_lower`` and
+        ``samples_upper`` (see `get_error_parts()`).
+    """
+
+    if estimate is None:
+        return dict.fromkeys(
+            ["lower", "upper", "draws", "samples_lower", "samples_upper"], 0.0
+        )
+    errors = {
+        name[len("error_") :]: value
+        for name, value in get_error_parts(estimate).items()
+    }
+    errors.update(lower=estimate.error_lower, upper=estimate.error_upper)
+    return errors
+
+
+def write_results(fname, provenance, labels, regions, budget):
+    """
+    Write a target's post-processing results (TEC-142 stages B and C).
 
     The file is updated in place: its local chains and stored draws are kept,
     and so are the groups of regions from earlier runs, though only the
@@ -202,14 +240,39 @@ def write_results(fname, provenance, labels, regions):
             ``discard`` or ``local_chain``) and, for large regions,
             ``convergence``: (quantity, level, value, error, converged) per
             quantile.
+
+        budget([QuantileBudget]):    The error budget of each quantile of the
+            combined posterior (see `error_budget.get_budget()`), written as
+            the table ``quantiles``.
     """
 
     with h5py.File(fname, "a") as output:
         output.attrs.update(provenance)
         output.attrs["regions"] = sorted(int(region) for region in regions)
-        if "labels" in output:
-            del output["labels"]
-        output.create_dataset("labels", data=labels.astype(numpy.int16))
+        for name, data in (
+            ("labels", labels.astype(numpy.int16)),
+            (
+                "quantiles",
+                numpy.array(
+                    [
+                        (
+                            row.quantity.encode(),
+                            row.level,
+                            row.value,
+                            row.error,
+                            row.error_upper,
+                            row.error_unlimited,
+                            row.converged,
+                        )
+                        for row in budget
+                    ],
+                    dtype=_quantiles_dtype,
+                ),
+            ),
+        ):
+            if name in output:
+                del output[name]
+            output.create_dataset(name, data=data)
         for region, attributes in regions.items():
             group = output.require_group(f"regions/{int(region)}")
             for name in list(group.attrs):
@@ -251,8 +314,10 @@ def read_results(fname, chain_steps=None):
             are stale.
 
     Returns:
-        dict:    ``provenance`` (the root's attributes), ``labels`` and
-        ``regions`` (as given to `write_results()`).
+        dict:    ``provenance`` (the root's attributes), ``labels``,
+        ``regions`` (as given to `write_results()`) and ``quantiles``
+        (quantity, level, value, error, error_upper, error_unlimited,
+        converged) per quantile of the combined posterior.
 
     Raises:
         RuntimeError:    If the results are stale.
@@ -278,4 +343,8 @@ def read_results(fname, chain_steps=None):
             "provenance": provenance,
             "labels": output["labels"][()],
             "regions": regions,
+            "quantiles": [
+                (row["quantity"].decode(), *row.tolist()[1:])
+                for row in output["quantiles"][()]
+            ],
         }

@@ -25,11 +25,20 @@ import numpy
 import pandas
 
 from chain_analysis import get_chain_expressions
+from error_budget import RegionSamples, get_budget, log_budget
 from group_convergence import test_groups
-from local_chain import get_group_input, resolve_small_groups
+from local_chain import (
+    get_group_input,
+    get_local_chain_samples,
+    resolve_small_groups,
+)
 from main_chain import MainChain
 from paths import results_dir, samples as samples_fname
-from postprocess_results import get_error_parts, write_results
+from postprocess_results import (
+    get_error_parts,
+    get_log_z_errors,
+    write_results,
+)
 from region_masses import estimate_region_masses
 from regions import build_region_rule
 from sample_params import SampleParams
@@ -238,9 +247,10 @@ def parse_command_line():
         "--convergence-max-error",
         type=float,
         default=0.01,
-        help="The large groups have converged if the error of the fraction of "
-        "positions below each quantile, combined over the groups with their "
-        "weights, is at most this.",
+        help="A target has converged if, at each quantile of the combined "
+        "posterior, the error of its CDF (from the chains and the regions' "
+        "weights, with the lower bounds of their log evidences' errors) is at "
+        "most this.",
     )
     parser.add_argument(
         "--postprocess-fname-pattern",
@@ -545,6 +555,91 @@ def plot_main_chain(main_chain, labels, discarded, config):
     plot_groups(labels, plot_data, ranges, discarded, config)
 
 
+def get_budget_regions(main_chain, labels, rule, results, config):
+    """
+    Return what the error budget needs of each region (`RegionSamples`).
+
+    A large region's samples are its main-chain positions after its group's
+    discard; a small region's are its local chain's after the discard stored
+    with it.
+
+    Args:
+        main_chain(MainChain):    The main chain.
+
+        labels(array):    The group of each main-chain position.
+
+        rule(RegionRule):    Assigns points to regions.
+
+        results((dict, dict, dict)):    The mass of each region, the
+            convergence of each large group and the main chain's quantities
+            (see `group_convergence.test_groups()`).
+
+        config:    The command line configuration.
+
+    Returns:
+        dict:    The `error_budget.RegionSamples` of each region.
+    """
+
+    masses, groups, quantities = results
+    regions = {}
+    for region in rule.large_regions + rule.small_regions:
+        if region in groups:
+            samples = (labels == region, quantities, groups[region].discard)
+        else:
+            samples = get_local_chain_samples(
+                get_group_input(
+                    labels == region,
+                    main_chain.positions,
+                    main_chain.log_prob,
+                    config,
+                )
+            )
+        regions[region] = RegionSamples(
+            *samples,
+            masses[region].weight,
+            get_log_z_errors(masses[region].estimate),
+        )
+    return regions
+
+
+def get_target_budget(main_chain, labels, rule, masses, config):
+    """
+    Test the large groups and return the error budget (TEC-142 stage C).
+
+    Args:
+        main_chain(MainChain):    The main chain.
+
+        labels(array):    The group of each main-chain position.
+
+        rule(RegionRule):    Assigns points to regions.
+
+        masses(dict):    The mass of each region (see
+            `region_masses.estimate_region_masses()`).
+
+        config:    The command line configuration.
+
+    Returns:
+        (dict, list):    The convergence of each large group (see
+        `group_convergence.test_groups()`) and the error budget of the
+        combined posterior (see `error_budget.get_budget()`), which is also
+        logged.
+    """
+
+    groups, quantities = test_groups(
+        main_chain, labels, rule.large_regions, config
+    )
+    budget = get_budget(
+        get_budget_regions(
+            main_chain, labels, rule, (masses, groups, quantities), config
+        ),
+        config.convergence_quantiles,
+        config.convergence_max_error,
+        rule.small_regions,
+    )
+    log_budget(budget, config.tic_id)
+    return groups, budget
+
+
 def save_results(main_chain, labels, rule, results, config):
     """
     Write the results to the post-processing file (TEC-142 stage B).
@@ -556,14 +651,16 @@ def save_results(main_chain, labels, rule, results, config):
 
         rule(RegionRule):    Assigns points to regions.
 
-        results((dict, (dict, bool))):    The mass of each region (see
-            `region_masses.estimate_region_masses()`) and the convergence of
-            the large groups (see `group_convergence.test_groups()`).
+        results((dict, dict, list)):    The mass of each region (see
+            `region_masses.estimate_region_masses()`), the convergence of the
+            large groups (see `group_convergence.test_groups()`) and the error
+            budget of the combined posterior (see `error_budget.get_budget()`),
+            which decides whether the target has converged.
 
         config:    The command line configuration.
     """
 
-    masses, (groups, converged) = results
+    masses, groups, budget = results
     regions = {}
     for region in rule.large_regions + rule.small_regions:
         mass = masses[region]
@@ -615,10 +712,11 @@ def save_results(main_chain, labels, rule, results, config):
                     path.dirname(path.dirname(path.abspath(__file__)))
                 ).commit()
             ),
-            "converged": converged,
+            "converged": all(row.converged for row in budget),
         },
         labels,
         regions,
+        budget,
     )
 
 
@@ -634,10 +732,10 @@ def main(config, main_chain=None):
             samples file.
 
     Returns:
-        (RegionRule, dict, (dict, bool)) or None:    The rule assigning points
-            to bridge-sampling regions, the mass of each region (see
-            `region_masses.estimate_region_masses()`) and the convergence of
-            the large groups (see `group_convergence.test_groups()`), or None
+        (RegionRule, dict, list) or None:    The rule assigning points to
+            bridge-sampling regions, the mass of each region (see
+            `region_masses.estimate_region_masses()`) and the error budget of
+            the combined posterior (see `error_budget.get_budget()`), or None
             without ``config.local_chains`` (small groups are then
             unresolved).
     """
@@ -687,14 +785,9 @@ def main(config, main_chain=None):
     masses = estimate_region_masses(
         main_chain, rule, labels, small_samples, config
     )
-    convergence = test_groups(
-        main_chain,
-        labels,
-        {region: masses[region] for region in rule.large_regions},
-        config,
-    )
-    save_results(main_chain, labels, rule, (masses, convergence), config)
-    return rule, masses, convergence
+    groups, budget = get_target_budget(main_chain, labels, rule, masses, config)
+    save_results(main_chain, labels, rule, (masses, groups, budget), config)
+    return rule, masses, budget
 
 
 if __name__ == "__main__":

@@ -162,26 +162,29 @@ def test_group(in_group, quantities, levels):
     return best
 
 
-def test_groups(main_chain, labels, masses, config):
+def test_groups(main_chain, labels, large_groups, config):
     """
     Test the convergence of a target's large groups, and log the results.
+
+    This finds each group's start discard and reports its quantiles; whether
+    the target has converged is decided by the error budget of the combined
+    posterior (`error_budget.get_budget()`).
 
     Args:
         main_chain(MainChain):    The main chain.
 
-        labels(array):    The group of each of its positions after merges,
-            shape (steps, walkers).
+        labels(array):    The group of each of its positions, shape (steps,
+            walkers).
 
-        masses(dict):    The `RegionMass` of each large group to test.
+        large_groups:    The large groups to test.
 
-        config:    The command line configuration (``burn_in``, ``thin``,
-            ``convergence_quantiles`` and ``convergence_max_error``).
+        config:    The command line configuration (``burn_in``, ``thin`` and
+            ``convergence_quantiles``).
 
     Returns:
-        (dict, bool):
-            The `GroupConvergence` of each group, and whether the errors of
-            all quantiles, combined with the groups' weights, are at most
-            ``config.convergence_max_error``.
+        (dict, dict):
+            The `GroupConvergence` of each group, and the main chain's
+            quantities (see `get_quantities()`).
     """
 
     quantities = get_quantities(
@@ -189,7 +192,7 @@ def test_groups(main_chain, labels, masses, config):
         main_chain.log_prob,
     )
     groups = {}
-    for group in masses:
+    for group in large_groups:
         groups[group] = test_group(
             labels == group, quantities, config.convergence_quantiles
         )
@@ -201,28 +204,14 @@ def test_groups(main_chain, labels, masses, config):
             sum(test.mixing.mixed for test in groups[group].tests),
             len(groups[group].tests),
         )
-    converged = True
-    for tests in zip(*(convergence.tests for convergence in groups.values())):
-        # The same quantity and level in each group.
-        error = numpy.sqrt(
-            sum(
-                (masses[group].weight * test.error) ** 2
-                for group, test in zip(groups, tests)
-            )
-        )
-        converged = converged and bool(error <= config.convergence_max_error)
-        _logger.info(
-            "%s, %g quantile: error %.4f of the fraction below it (%s).",
-            tests[0].quantity,
-            tests[0].level,
-            error,
-            ", ".join(
-                f"group {group}: {test.error:.4f}"
-                + ("" if test.mixing.mixed else " not converged")
-                for group, test in zip(groups, tests)
-            ),
-        )
-    _logger.info(
-        "The large groups have %sconverged.", "" if converged else "not "
-    )
-    return groups, converged
+        for test in groups[group].tests:
+            if not test.mixing.mixed:
+                _logger.info(
+                    "Group %d: %s %g quantile has not converged (burn-in %.0f "
+                    "steps).",
+                    group,
+                    test.quantity,
+                    test.level,
+                    test.mixing.fit.get_burn_in() * config.thin,
+                )
+    return groups, quantities

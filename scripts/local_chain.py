@@ -452,6 +452,31 @@ def get_backend(group, read_only=False):
     )
 
 
+def get_local_chain_samples(group):
+    """
+    Return a group's local chain as the error budget takes a region's chain.
+
+    Args:
+        group(dict):    See `run_local_chain()`.
+
+    Returns:
+        (array, dict, int):    Whether each position is in the region (all of
+        them: the chain is confined), the quantities at each position (see
+        `group_convergence.get_quantities()`), and the discard stored with the
+        chain.
+    """
+
+    local_chain = get_backend(group, read_only=True)
+    with h5py.File(group["fname"], "r") as local_file:
+        discard = int(local_file[group["chain_name"]].attrs["discard"])
+    log_prob = local_chain.get_log_prob()
+    return (
+        numpy.ones(log_prob.shape, dtype=bool),
+        get_quantities(local_chain.get_blobs(), log_prob),
+        discard,
+    )
+
+
 def pool_samples(samples):
     """
     Return the samples of several regions as one region's.
