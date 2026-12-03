@@ -18,6 +18,7 @@ import logging
 
 from configargparse import ArgumentParser, DefaultsFormatter
 from corner import corner
+import git.repo
 from matplotlib import pyplot
 from matplotlib.lines import Line2D
 import numpy
@@ -25,9 +26,10 @@ import pandas
 
 from chain_analysis import get_chain_expressions
 from group_convergence import test_groups
-from local_chain import resolve_small_groups
+from local_chain import get_group_input, resolve_small_groups
 from main_chain import MainChain
 from paths import results_dir, samples as samples_fname
+from postprocess_results import get_error_parts, write_results
 from region_masses import estimate_region_masses
 from regions import build_region_rule
 from sample_params import SampleParams
@@ -543,6 +545,83 @@ def plot_main_chain(main_chain, labels, discarded, config):
     plot_groups(labels, plot_data, ranges, discarded, config)
 
 
+def save_results(main_chain, labels, rule, results, config):
+    """
+    Write the results to the post-processing file (TEC-142 stage B).
+
+    Args:
+        main_chain(MainChain):    The main chain.
+
+        labels(array):    The group of each main-chain position.
+
+        rule(RegionRule):    Assigns points to regions.
+
+        results((dict, (dict, bool))):    The mass of each region (see
+            `region_masses.estimate_region_masses()`) and the convergence of
+            the large groups (see `group_convergence.test_groups()`).
+
+        config:    The command line configuration.
+    """
+
+    masses, (groups, converged) = results
+    regions = {}
+    for region in rule.large_regions + rule.small_regions:
+        mass = masses[region]
+        attributes = {
+            "weight": mass.weight,
+            "log_weight_error_lower": mass.log_weight_error_lower,
+            "log_weight_error_upper": mass.log_weight_error_upper,
+            "chain_fraction": mass.chain_fraction,
+            "large": region in rule.large_regions,
+        }
+        if mass.estimate is not None:
+            attributes.update(
+                log_evidence=mass.estimate.log_evidence,
+                error_lower=mass.estimate.error_lower,
+                error_upper=mass.estimate.error_upper,
+                **get_error_parts(mass.estimate),
+            )
+        if region in groups:
+            attributes["discard"] = groups[region].discard * config.thin
+            attributes["convergence"] = [
+                (
+                    test.quantity,
+                    test.level,
+                    test.value,
+                    test.error,
+                    test.mixing.mixed,
+                )
+                for test in groups[region].tests
+            ]
+        else:
+            attributes["local_chain"] = get_group_input(
+                labels == region,
+                main_chain.positions,
+                main_chain.log_prob,
+                config,
+            )["chain_name"]
+        regions[region] = attributes
+    write_results(
+        config.postprocess_fname_pattern.format(tic_id=config.tic_id),
+        {
+            "tic_id": config.tic_id,
+            "chain_file": main_chain.backend.filename,
+            "chain_steps": main_chain.backend.iteration,
+            "burn_in": config.burn_in,
+            "thin": config.thin,
+            "seed": config.seed,
+            "git_hash": str(
+                git.repo.Repo(
+                    path.dirname(path.dirname(path.abspath(__file__)))
+                ).commit()
+            ),
+            "converged": converged,
+        },
+        labels,
+        regions,
+    )
+
+
 def main(config, main_chain=None):
     """
     Find and report the coarse groups of one target's walkers.
@@ -614,6 +693,7 @@ def main(config, main_chain=None):
         {region: masses[region] for region in rule.large_regions},
         config,
     )
+    save_results(main_chain, labels, rule, (masses, convergence), config)
     return rule, masses, convergence
 
 

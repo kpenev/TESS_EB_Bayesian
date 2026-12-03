@@ -138,3 +138,144 @@ class RegionDraws:
             self._seed,
             self._num_batches,
         )
+
+
+# The columns of a group's convergence table.
+_convergence_dtype = numpy.dtype(
+    [
+        ("quantity", "S32"),
+        ("level", float),
+        ("value", float),
+        ("error", float),
+        ("converged", bool),
+    ]
+)
+
+
+def get_error_parts(estimate):
+    """
+    Return the parts of a cross-fitted log evidence's error, by source.
+
+    Args:
+        estimate(CrossFitEstimate):    See
+            `bridge_sampling.cross_fit_log_evidence()`.
+
+    Returns:
+        dict:    ``error_draws``, the error from the draws (independent between
+        the halves), and ``error_samples_lower`` and ``error_samples_upper``,
+        the error from the chain's samples if the halves' sample terms are
+        independent or fully correlated.
+    """
+
+    draws = [half.draw_variance for half, _ in estimate.halves]
+    samples = [half.sample_variance for half, _ in estimate.halves]
+    return {
+        "error_draws": numpy.sqrt(sum(draws)) / 2,
+        "error_samples_lower": numpy.sqrt(sum(samples)) / 2,
+        "error_samples_upper": sum(numpy.sqrt(samples)) / 2,
+    }
+
+
+def write_results(fname, provenance, labels, regions):
+    """
+    Write a target's post-processing results (TEC-142 stage B).
+
+    The file is updated in place: its local chains and stored draws are kept,
+    and so are the groups of regions from earlier runs, though only the
+    regions listed in the root's ``regions`` attribute are current.
+
+    Args:
+        fname(str):    The post-processing file.
+
+        provenance(dict):    The root's attributes: ``tic_id``,
+            ``chain_file``, ``chain_steps`` (the chain's length when
+            post-processed), ``burn_in``, ``thin``, ``seed``, ``git_hash`` and
+            ``converged``.
+
+        labels(array):    The region of each main-chain position after the
+            burn-in (thinned), shape (steps, walkers); positions in no region
+            (discarded groups) are labelled by their group anyway, and are not
+            in ``regions``.
+
+        regions(dict):    For each region, its attributes (``weight``,
+            ``log_evidence``, the errors, ``chain_fraction``, ``large``, and
+            ``discard`` or ``local_chain``) and, for large regions,
+            ``convergence``: (quantity, level, value, error, converged) per
+            quantile.
+    """
+
+    with h5py.File(fname, "a") as output:
+        output.attrs.update(provenance)
+        output.attrs["regions"] = sorted(int(region) for region in regions)
+        if "labels" in output:
+            del output["labels"]
+        output.create_dataset("labels", data=labels.astype(numpy.int16))
+        for region, attributes in regions.items():
+            group = output.require_group(f"regions/{int(region)}")
+            for name in list(group.attrs):
+                del group.attrs[name]
+            convergence = attributes.get("convergence")
+            group.attrs.update(
+                {
+                    name: value
+                    for name, value in attributes.items()
+                    if name != "convergence" and value is not None
+                }
+            )
+            if "convergence" in group:
+                del group["convergence"]
+            if convergence is not None:
+                group.create_dataset(
+                    "convergence",
+                    data=numpy.array(
+                        [
+                            (quantity.encode(), level, value, error, converged)
+                            for quantity, level, value, error, converged in (
+                                convergence
+                            )
+                        ],
+                        dtype=_convergence_dtype,
+                    ),
+                )
+
+
+def read_results(fname, chain_steps=None):
+    """
+    Read a target's post-processing results.
+
+    Args:
+        fname(str):    The post-processing file.
+
+        chain_steps(int or None):    The samples file's current length. If
+            given, results for a chain of another length are refused: they
+            are stale.
+
+    Returns:
+        dict:    ``provenance`` (the root's attributes), ``labels`` and
+        ``regions`` (as given to `write_results()`).
+
+    Raises:
+        RuntimeError:    If the results are stale.
+    """
+
+    with h5py.File(fname, "r") as output:
+        provenance = dict(output.attrs)
+        if chain_steps is not None and provenance["chain_steps"] != chain_steps:
+            raise RuntimeError(
+                f"{fname} has results for {provenance['chain_steps']} steps of "
+                f"the chain, which now has {chain_steps}: post-process again."
+            )
+        regions = {}
+        for region in provenance.pop("regions"):
+            group = output[f"regions/{region}"]
+            regions[int(region)] = dict(group.attrs)
+            if "convergence" in group:
+                regions[int(region)]["convergence"] = [
+                    (row["quantity"].decode(), *row.tolist()[1:])
+                    for row in group["convergence"][()]
+                ]
+        return {
+            "provenance": provenance,
+            "labels": output["labels"][()],
+            "regions": regions,
+        }
