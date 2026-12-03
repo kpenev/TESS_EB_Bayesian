@@ -309,7 +309,9 @@ def run_local_chain(group, in_region, log_likelihood, config):
     by hand needs a discard set too. The chain is confined to the region
     (`ConfinedLogProbability`), so it cannot leak; the fraction of points it
     evaluated outside the region is recorded with it, as a diagnostic of how
-    much the boundary matters.
+    much the boundary matters. So is whether its log-probability quantiles
+    converged, which decides whether an unresolved chain's region weight can
+    be trusted (see `get_local_chain_state()`).
 
     Args:
         group(dict):    The group: its walkers ("walkers"), their positions
@@ -384,6 +386,13 @@ def run_local_chain(group, in_region, log_likelihood, config):
         chain_group.attrs["verdict"] = verdict
         chain_group.attrs["discard"] = convergence.discard
         chain_group.attrs["outside_fraction"] = confined.get_outside_fraction()
+        # Whether an unresolved chain's weight can be trusted at all (TEC-142
+        # comment of 2026-12-03 on unconverged local chains).
+        chain_group.attrs["log_prob_converged"] = all(
+            test.mixing.mixed
+            for test in convergence.tests
+            if test.quantity == "log_prob"
+        )
     return verdict
 
 
@@ -475,6 +484,32 @@ def get_local_chain_samples(group):
         get_quantities(local_chain.get_blobs(), log_prob),
         discard,
     )
+
+
+def get_local_chain_state(group):
+    """
+    Return a group's local chain verdict, and whether its weight is reliable.
+
+    An unresolved chain's region still gets a weight from the bridge, but if
+    its log-probability quantiles have not converged it may still be climbing
+    toward the region's bulk, so that weight may be badly underestimated
+    (TEC-142 comment of 2026-12-03 on unconverged local chains).
+
+    Args:
+        group(dict):    See `run_local_chain()`.
+
+    Returns:
+        (str, bool):    The verdict (see `run_local_chain()`) and whether the
+        log-probability quantiles converged (true for chains declared
+        converged, and for converged chains stored before this was recorded).
+    """
+
+    with h5py.File(group["fname"], "r") as local_file:
+        attributes = local_file[group["chain_name"]].attrs
+        verdict = str(attributes["verdict"])
+        return verdict, bool(
+            attributes.get("log_prob_converged", verdict != "unresolved")
+        )
 
 
 def pool_samples(samples):
@@ -583,10 +618,12 @@ def resolve_small_groups(main_chain, labels, rule, config):
     large group would take its share from the main chain, which does not mix
     between them.
 
-    No mass can be estimated while a small region's local chain is
-    unresolved: its mass is unknown. Such a target fails here. Rerunning
-    resumes its local chains, or a local chain can be declared converged by
-    hand.
+    A local chain still unresolved after this run's steps does not stop
+    post-processing: its region is bridged with the samples it has, and
+    counts at its worst in the error budget (TEC-142 comment of 2026-12-03 on
+    unconverged local chains; see `get_local_chain_state()`). If that costs
+    too much, the target fails the budget, and rerunning resumes its local
+    chains; a local chain can also be declared converged by hand.
 
     Args:
         main_chain(MainChain):    The main chain's window and the function
@@ -603,8 +640,9 @@ def resolve_small_groups(main_chain, labels, rule, config):
         (dict, dict):
             The verdict of each small region's local chain ("converged",
             "unresolved", or "declared converged" if set by hand); and for
-            each the samples of its region, its local chain's steps after the
-            stored discard, in the form bridge sampling takes them (see
+            each, whatever its verdict, the samples of its region, its local
+            chain's steps after the stored discard, in the form bridge
+            sampling takes them (see
             `bridge_sampling.cross_fit_log_evidence()`): one row per sample
             of "positions", "log_prob" and "walkers" (the local chain's).
     """
@@ -627,29 +665,29 @@ def resolve_small_groups(main_chain, labels, rule, config):
             group_input["walkers"],
             verdicts[group],
         )
-        if verdicts[group] in ("converged", "declared converged"):
-            local_chain = get_backend(group_input, read_only=True)
-            with h5py.File(group_input["fname"], "r") as local_file:
-                discard = int(
-                    local_file[group_input["chain_name"]].attrs["discard"]
-                )
-            kept = local_chain.get_log_prob(discard=discard)
-            region_samples[group] = {
-                "positions": local_chain.get_chain(discard=discard).reshape(
-                    kept.size, -1
-                ),
-                "log_prob": kept.flatten(),
-                "walkers": numpy.broadcast_to(
-                    numpy.arange(kept.shape[1]), kept.shape
-                ).flatten(),
-            }
+        local_chain = get_backend(group_input, read_only=True)
+        with h5py.File(group_input["fname"], "r") as local_file:
+            discard = int(
+                local_file[group_input["chain_name"]].attrs["discard"]
+            )
+        kept = local_chain.get_log_prob(discard=discard)
+        region_samples[group] = {
+            "positions": local_chain.get_chain(discard=discard).reshape(
+                kept.size, -1
+            ),
+            "log_prob": kept.flatten(),
+            "walkers": numpy.broadcast_to(
+                numpy.arange(kept.shape[1]), kept.shape
+            ).flatten(),
+        }
     unresolved = sorted(
         group for group, verdict in verdicts.items() if verdict == "unresolved"
     )
     if unresolved:
-        raise RuntimeError(
-            f"TIC {config.tic_id}: the local chains of groups {unresolved} "
-            "are unresolved, so no masses can be estimated; rerun to resume "
-            "them, or declare them converged."
+        _logger.warning(
+            "TIC %d: the local chains of groups %s are unresolved; their "
+            "regions count at their worst in the error budget.",
+            config.tic_id,
+            unresolved,
         )
     return verdicts, region_samples

@@ -24,7 +24,15 @@ _logger = logging.getLogger(__name__)
 
 RegionSamples = namedtuple(
     "RegionSamples",
-    ["in_group", "quantities", "discard", "weight", "log_z_errors"],
+    [
+        "in_group",
+        "quantities",
+        "discard",
+        "weight",
+        "log_z_errors",
+        "pessimistic_weight",
+    ],
+    defaults=[None],
 )
 """
 What the error budget needs of one region.
@@ -44,6 +52,13 @@ Attributes:
         ``lower`` and ``upper`` (see `bridge_sampling.cross_fit_log_evidence`),
         and the parts ``draws``, ``samples_lower`` and ``samples_upper`` (see
         `postprocess_results.get_error_parts()`); all 0 for a single region.
+
+    pessimistic_weight(float or None):    For a small region whose local
+        chain is unresolved, the largest weight it may have; it then counts
+        at its worst in the budget: this weight replaces ``weight`` in its
+        error terms, and its CDF error is max(F_r, 1 - F_r) at every quantile
+        (TEC-142 comment of 2026-12-03 on unconverged local chains). None
+        otherwise.
 """
 
 QuantileBudget = namedtuple(
@@ -203,11 +218,25 @@ def get_budget(regions, levels, max_error, small_regions=()):
     for name in next(iter(regions.values())).quantities:
         for level in levels:
             value, chain_errors = _find_quantile(regions, name, level)
+            # A region whose local chain is unresolved counts at its worst.
+            for label, region in regions.items():
+                if region.pessimistic_weight is not None:
+                    share, _, _, later = chain_errors[label]
+                    chain_errors[label] = (
+                        share,
+                        max(share, 1 - share),
+                        False,
+                        later,
+                    )
             # Per region: weight, F_r - q, sigma_r, and e_r (lower, upper and
             # with unlimited draws and local-chain steps).
             terms = [
                 (
-                    region.weight,
+                    (
+                        region.weight
+                        if region.pessimistic_weight is None
+                        else region.pessimistic_weight
+                    ),
                     chain_errors[label][0] - level,
                     chain_errors[label][1],
                     region.log_z_errors["lower"],

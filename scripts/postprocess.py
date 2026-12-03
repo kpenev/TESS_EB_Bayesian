@@ -30,6 +30,7 @@ from group_convergence import test_groups
 from local_chain import (
     get_group_input,
     get_local_chain_samples,
+    get_local_chain_state,
     resolve_small_groups,
 )
 from main_chain import MainChain
@@ -131,6 +132,16 @@ def parse_command_line():
         "needs at least ndim + 1 = 22 walkers present at once, with some "
         "margin); they get local chains and are drawn with large, opaque "
         "markers in the corner plot.",
+    )
+    parser.add_argument(
+        "--unconverged-log-margin",
+        type=float,
+        default=numpy.log(10.0),
+        help="A small region whose local chain is unresolved counts in the "
+        "error budget with a pessimistic weight: its log weight raised by 3 "
+        "times its upper error plus this margin, for a bridge fitted to "
+        "unconverged samples (1 if its log-probability quantiles have not "
+        "converged either).",
     )
     parser.add_argument(
         "--stuck-max-log-mass",
@@ -568,13 +579,51 @@ def plot_main_chain(main_chain, labels, discarded, config):
     plot_groups(labels, plot_data, ranges, discarded, config)
 
 
+def _get_pessimistic_weight(mass, group_input, config):
+    """
+    Return the largest weight a small region may have, if its chain is open.
+
+    TEC-142 comment of 2026-12-03 on unconverged local chains: the weight's
+    log raised by 3 times its upper error plus
+    ``config.unconverged_log_margin``, at most 1; or 1 if the local chain's
+    log-probability quantiles have not converged (it may still be climbing
+    toward the region's bulk).
+
+    Args:
+        mass(RegionMass):    The region's mass.
+
+        group_input(dict):    Where its local chain is (see
+            `local_chain.get_group_input()`).
+
+        config:    The command line configuration.
+
+    Returns:
+        float or None:    The pessimistic weight, or None if the local chain
+        is converged or declared converged.
+    """
+
+    verdict, reliable = get_local_chain_state(group_input)
+    if verdict != "unresolved":
+        return None
+    if not reliable:
+        return 1.0
+    return min(
+        1.0,
+        mass.weight
+        * numpy.exp(
+            3 * mass.log_weight_error_upper + config.unconverged_log_margin
+        ),
+    )
+
+
 def get_budget_regions(main_chain, labels, rule, results, config):
     """
     Return what the error budget needs of each region (`RegionSamples`).
 
     A large region's samples are its main-chain positions after its group's
     discard; a small region's are its local chain's after the discard stored
-    with it.
+    with it. A small region whose local chain is unresolved gets a
+    pessimistic weight (see `_get_pessimistic_weight()`).
 
     Args:
         main_chain(MainChain):    The main chain.
@@ -594,23 +643,25 @@ def get_budget_regions(main_chain, labels, rule, results, config):
     """
 
     masses, groups, quantities = results
-    regions = {}
-    for region in rule.large_regions + rule.small_regions:
-        if region in groups:
-            samples = (labels == region, quantities, groups[region].discard)
-        else:
-            samples = get_local_chain_samples(
-                get_group_input(
-                    labels == region,
-                    main_chain.positions,
-                    main_chain.log_prob,
-                    config,
-                )
-            )
-        regions[region] = RegionSamples(
-            *samples,
+    regions = {
+        region: RegionSamples(
+            labels == region,
+            quantities,
+            groups[region].discard,
             masses[region].weight,
             get_log_z_errors(masses[region].estimate),
+        )
+        for region in rule.large_regions
+    }
+    for region in rule.small_regions:
+        group_input = get_group_input(
+            labels == region, main_chain.positions, main_chain.log_prob, config
+        )
+        regions[region] = RegionSamples(
+            *get_local_chain_samples(group_input),
+            masses[region].weight,
+            get_log_z_errors(masses[region].estimate),
+            _get_pessimistic_weight(masses[region], group_input, config),
         )
     return regions
 
@@ -695,12 +746,24 @@ def save_results(main_chain, labels, rule, results, config):
                 for test in groups[region].tests
             ]
         else:
-            attributes["local_chain"] = get_group_input(
+            group_input = get_group_input(
                 labels == region,
                 main_chain.positions,
                 main_chain.log_prob,
                 config,
-            )["chain_name"]
+            )
+            pessimistic_weight = _get_pessimistic_weight(
+                mass, group_input, config
+            )
+            attributes.update(
+                local_chain=group_input["chain_name"],
+                local_chain_verdict=get_local_chain_state(group_input)[0],
+                pessimistic_weight=(
+                    numpy.nan
+                    if pessimistic_weight is None
+                    else pessimistic_weight
+                ),
+            )
         regions[region] = attributes
     write_results(
         config.postprocess_fname_pattern.format(tic_id=config.tic_id),

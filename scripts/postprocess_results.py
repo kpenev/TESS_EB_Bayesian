@@ -237,9 +237,10 @@ def write_results(fname, provenance, labels, regions, budget):
 
         regions(dict):    For each region, its attributes (``weight``,
             ``log_evidence``, the errors, ``chain_fraction``, ``large``, and
-            ``discard`` or ``local_chain``) and, for large regions,
-            ``convergence``: (quantity, level, value, error, converged) per
-            quantile.
+            ``discard``, or ``local_chain`` with ``local_chain_verdict`` and
+            ``pessimistic_weight``, NaN unless the chain is unresolved) and,
+            for large regions, ``convergence``: (quantity, level, value,
+            error, converged) per quantile.
 
         budget([QuantileBudget]):    The error budget of each quantile of the
             combined posterior (see `error_budget.get_budget()`), written as
