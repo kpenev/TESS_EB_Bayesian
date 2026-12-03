@@ -120,7 +120,9 @@ def get_region_error(region, name, value, first):
     F_r and its error are from the steps after the first discard at which it
     mixes. A region entirely on one side after ``first`` has F_r 0 or 1
     exactly. If the indicator mixes after no discard, F_r is from the steps
-    after ``first``, with the largest possible error, max(F_r, 1 - F_r).
+    after ``first``, with the whole share on its minority side as its error,
+    min(F_r, 1 - F_r): that mass might be anywhere from none to double what
+    was sampled (TEC-142 comment of 2026-12-02 on unmixed indicators).
 
     Returns:
         (float, float, bool, int):    F_r, its error, whether the indicator
@@ -144,7 +146,7 @@ def get_region_error(region, name, value, first):
                 True,
                 steps.discard,
             )
-    return first_share, max(first_share, 1 - first_share), False, first
+    return first_share, min(first_share, 1 - first_share), False, first
 
 
 def _find_quantile(regions, name, level):
