@@ -416,7 +416,7 @@ class GroupSteps:
         )
 
 
-def scan_discards(in_group, discard_step=0.02):
+def scan_discards(in_group, discard_step=0.02, first=0):
     """
     Discard more and more steps from the start, over the whole window.
 
@@ -433,13 +433,16 @@ def scan_discards(in_group, discard_step=0.02):
         discard_step(float):    The discards tried are multiples of this
             fraction of the window.
 
+        first(int):    The first discard tried; the later ones are this plus
+            multiples of the step.
+
     Yields:
         GroupSteps:    The steps after each discard, fewest discarded first,
-        starting with none.
+        starting with `first`.
     """
 
     step = max(int(discard_step * in_group.shape[0]), 1)
-    for discard in range(0, in_group.shape[0], step):
+    for discard in range(first, in_group.shape[0], step):
         steps = GroupSteps(in_group, discard)
         if steps.max_steps == 0:
             return

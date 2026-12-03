@@ -18,7 +18,7 @@ import logging
 
 import numpy
 
-from walker_mixing import GroupSteps
+from walker_mixing import scan_discards
 
 _logger = logging.getLogger(__name__)
 
@@ -76,25 +76,26 @@ Attributes:
         steps (upper bounds), i.e. what no automatic extension can reduce.
 
     chain_errors(dict):    For each region, (F_r(x_q), sigma_r, whether its
-        indicator mixes).
+        indicator mixes, the steps discarded beyond the region's discard);
+        see `get_region_error()`.
 
     converged(bool):    Whether ``error`` is within the limit.
 """
 
 
-def get_combined_quantile(regions, name, level):
+def get_combined_quantile(regions, name, level, discards):
     """
     Return x_q of one quantity: the weighted quantile of all regions' samples.
 
-    Each sample of region r after its discard has weight w_r / n_r.
+    Each sample of region r after its discard for this quantile (``discards``,
+    by region) has weight w_r / n_r.
     """
 
     values = []
     weights = []
-    for region in regions.values():
-        kept = region.quantities[name][region.discard :][
-            region.in_group[region.discard :]
-        ]
+    for label, region in regions.items():
+        discard = discards[label]
+        kept = region.quantities[name][discard:][region.in_group[discard:]]
         values.append(kept)
         weights.append(numpy.full(kept.size, region.weight / kept.size))
     values = numpy.concatenate(values)
@@ -109,25 +110,73 @@ def get_combined_quantile(regions, name, level):
     ]
 
 
-def get_region_error(region, name, value):
+def get_region_error(region, name, value, first):
     """
-    Return F_r at a value, its error and whether its indicator mixes.
+    Return F_r at a value, its error, whether its indicator mixes and when.
 
-    A region entirely on one side has F_r 0 or 1 exactly. One whose indicator
-    does not mix after its discard (see `GroupSteps.test_mixing()`) counts
-    with the largest possible error, max(F_r, 1 - F_r).
+    The indicator is tested (see `GroupSteps.test_mixing()`) after the
+    discard ``first`` and, if it does not mix there, after later and later
+    discards of the same scan (TEC-142 comment of 2026-12-02 on the discards);
+    F_r and its error are from the steps after the first discard at which it
+    mixes. A region entirely on one side after ``first`` has F_r 0 or 1
+    exactly. If the indicator mixes after no discard, F_r is from the steps
+    after ``first``, with the largest possible error, max(F_r, 1 - F_r).
+
+    Returns:
+        (float, float, bool, int):    F_r, its error, whether the indicator
+        mixes, and the (thinned) steps discarded: where it mixes, else
+        ``first``.
     """
 
-    steps = GroupSteps(region.in_group, region.discard)
     below = region.quantities[name] <= value
-    share = numpy.mean(steps.get_values(below))
-    if share in (0.0, 1.0):
-        return share, 0.0, True
-    mixing = steps.test_mixing(below, require_first_order=False)
-    worst = max(share, 1 - share)
-    if not mixing.mixed:
-        return share, worst, False
-    return share, min(worst, mixing.fit.get_share_error()), True
+    first_share = None
+    for steps in scan_discards(region.in_group, first=first):
+        share = numpy.mean(steps.get_values(below))
+        if first_share is None:
+            first_share = share
+            if share in (0.0, 1.0):
+                return share, 0.0, True, first
+        mixing = steps.test_mixing(below, require_first_order=False)
+        if mixing.mixed:
+            return (
+                share,
+                min(max(share, 1 - share), mixing.fit.get_share_error()),
+                True,
+                steps.discard,
+            )
+    return first_share, max(first_share, 1 - first_share), False, first
+
+
+def _find_quantile(regions, name, level):
+    """
+    Return x_q and each region's part, from the samples the budget keeps.
+
+    x_q is computed from each region's samples after its discard for this
+    quantile, starting with its own; a region whose indicator at x_q needs a
+    later start gets that discard, and x_q is recomputed, until no discard
+    changes (TEC-142 comment of 2026-12-02 on the quantiles). The discards only
+    grow, so this ends.
+
+    Returns:
+        (float, dict):    x_q, and for each region F_r(x_q), its error,
+        whether the indicator mixes, and the (thinned) steps discarded beyond
+        the region's own discard.
+    """
+
+    discards = {label: region.discard for label, region in regions.items()}
+    while True:
+        value = get_combined_quantile(regions, name, level, discards)
+        chain_errors = {
+            label: get_region_error(region, name, value, discards[label])
+            for label, region in regions.items()
+        }
+        later = {label: errors[3] for label, errors in chain_errors.items()}
+        if later == discards:
+            return value, {
+                label: (*errors[:3], errors[3] - regions[label].discard)
+                for label, errors in chain_errors.items()
+            }
+        discards = later
 
 
 def get_budget(regions, levels, max_error, small_regions=()):
@@ -151,11 +200,7 @@ def get_budget(regions, levels, max_error, small_regions=()):
     budget = []
     for name in next(iter(regions.values())).quantities:
         for level in levels:
-            value = get_combined_quantile(regions, name, level)
-            chain_errors = {
-                label: get_region_error(region, name, value)
-                for label, region in regions.items()
-            }
+            value, chain_errors = _find_quantile(regions, name, level)
             # Per region: weight, F_r - q, sigma_r, and e_r (lower, upper and
             # with unlimited draws and local-chain steps).
             terms = [
@@ -200,8 +245,28 @@ def get_budget(regions, levels, max_error, small_regions=()):
     return budget
 
 
-def log_budget(budget, tic_id):
-    """Log the error budget of every quantile, and the target's verdict."""
+def _describe_region_error(region, errors, thin):
+    """Return how the log shows one region's part of a quantile's budget."""
+
+    share, error, mixed, later = errors
+    return (
+        f"{region}: {share:.3f} +- {error:.4f}"
+        + ("" if mixed else " (not converged)")
+        + (f" ({later * thin} steps later)" if later else "")
+    )
+
+
+def log_budget(budget, tic_id, thin):
+    """
+    Log the error budget of every quantile, and the target's verdict.
+
+    Args:
+        budget([QuantileBudget]):    See `get_budget()`.
+
+        tic_id(int):    The target.
+
+        thin(int):    The thinning of the steps the discards count.
+    """
 
     for row in budget:
         _logger.info(
@@ -216,10 +281,16 @@ def log_budget(budget, tic_id):
             row.error_upper,
             row.error_unlimited,
             ", ".join(
-                f"{region}: {share:.3f} +- {error:.4f}"
-                + ("" if mixed else " (not converged)")
-                for region, (share, error, mixed) in row.chain_errors.items()
+                _describe_region_error(region, errors, thin)
+                for region, errors in row.chain_errors.items()
             ),
+        )
+    for region in budget[0].chain_errors:
+        _logger.info(
+            "Region %s: the budget discarded up to %d steps beyond the "
+            "discard the bridge used.",
+            region,
+            max(row.chain_errors[region][3] for row in budget) * thin,
         )
     _logger.info(
         "TIC %d has %sconverged.",

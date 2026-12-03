@@ -627,7 +627,7 @@ def get_target_budget(main_chain, labels, rule, results, config):
         config.convergence_max_error,
         rule.small_regions,
     )
-    log_budget(budget, config.tic_id)
+    log_budget(budget, config.tic_id, config.thin)
     return budget
 
 
