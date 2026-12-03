@@ -33,6 +33,7 @@ import numpy
 from scipy.spatial import cKDTree
 
 from walker_distances import whiten
+from walker_groups import is_large
 
 _logger = logging.getLogger(__name__)
 
@@ -423,9 +424,7 @@ def build_region_rule(main_chain, grouping, config):
     for group in numpy.unique(labels):
         if group in grouping["discarded"]:
             continue
-        if (labels == group).any(
-            axis=0
-        ).sum() >= config.group_min_large_walkers:
+        if is_large(labels == group, config.group_min_large_walkers):
             large_groups.append(int(group))
         else:
             small_groups.append(int(group))

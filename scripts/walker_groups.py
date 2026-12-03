@@ -421,3 +421,26 @@ def find_groups(positions, config):
             group["separation"],
         )
     return labels, coarse_labels, splits
+
+
+def is_large(in_group, min_walkers):
+    """
+    Return whether a group is large: whether the main chain alone samples it.
+
+    The stretch move proposes along lines through pairs of walkers, so a group
+    needs at least ndim + 1 walkers present at once to explore all its
+    directions. Large groups have a median over steps of walkers present of
+    at least ``min_walkers`` (TEC-142; TEC-146 closed): counting walkers ever
+    in the group would count those that only pass through.
+
+    Args:
+        in_group(array):    Whether each position is in the group, shape
+            (steps, walkers).
+
+        min_walkers(int):    The smallest median number of walkers present.
+
+    Returns:
+        bool:    Whether the group is large.
+    """
+
+    return bool(numpy.median(in_group.sum(axis=1)) >= min_walkers)

@@ -42,7 +42,7 @@ from postprocess_results import (
 from region_masses import estimate_region_masses
 from regions import build_region_rule
 from sample_params import SampleParams
-from walker_groups import find_groups
+from walker_groups import find_groups, is_large
 
 _logger = logging.getLogger(__name__)
 
@@ -91,11 +91,12 @@ def parse_command_line():
         "--group-min-split-walkers",
         type=int,
         default=44,
-        help="Groups with fewer walkers are not bisected: neither half could "
-        "have ndim + 1 = 22 walkers, and smaller groups are found by step "
-        "1b. Deliberately below twice --group-min-large-walkers: a gap "
-        "missed here gives a wrong weight silently, while splitting into "
-        "two small halves only costs local chains.",
+        help="Groups with fewer walkers ever in them are not bisected: "
+        "neither half could have ndim + 1 = 22 walkers, and smaller groups "
+        "are found by step 1b. Counted as walkers ever, not present, and "
+        "deliberately below twice --group-min-large-walkers: a gap missed "
+        "here gives a wrong weight silently, while splitting into two small "
+        "halves only costs local chains.",
     )
     parser.add_argument(
         "--group-histogram-bins",
@@ -125,11 +126,11 @@ def parse_command_line():
         "--group-min-large-walkers",
         type=int,
         default=32,
-        help="Groups with fewer walkers ever in them than this cannot be "
-        "trusted to sample their region (they need at least ndim + 1 = 22 "
-        "walkers that stay, and a kept split allows up to about 10 brief "
-        "visitors; TEC-146 checks the cost); they get local chains and are "
-        "drawn with large, opaque markers in the corner plot.",
+        help="Groups with a median over steps of fewer walkers present than "
+        "this cannot be trusted to sample their region (the stretch move "
+        "needs at least ndim + 1 = 22 walkers present at once, with some "
+        "margin); they get local chains and are drawn with large, opaque "
+        "markers in the corner plot.",
     )
     parser.add_argument(
         "--walker-link-factor",
@@ -356,10 +357,10 @@ def find_discarded_groups(labels, move_rates, config):
     it (along the directions it proposes in) over its distance to the
     walkers it pairs with. A walker stuck in its own small hole accepts
     almost nothing, while a lone walker in a broad region moves about as
-    often as the slow walkers of a large group. Groups with fewer than
-    ``config.group_min_large_walkers`` walkers, all of which move less often
-    than ``config.discard_move_fraction`` times the median move rate of all
-    walkers, are discarded.
+    often as the slow walkers of a large group. Small groups (see
+    `walker_groups.is_large()`) whose walkers all move less often than
+    ``config.discard_move_fraction`` times the median move rate of all
+    walkers are discarded.
 
     Args:
         labels(array):    The group of each position, shape (steps,
@@ -377,10 +378,10 @@ def find_discarded_groups(labels, move_rates, config):
     threshold = config.discard_move_fraction * numpy.median(move_rates)
     discarded = set()
     for group in range(labels.max() + 1):
-        walkers = numpy.flatnonzero((labels == group).any(axis=0))
+        in_group = labels == group
         if (
-            walkers.size < config.group_min_large_walkers
-            and (move_rates[walkers] < threshold).all()
+            not is_large(in_group, config.group_min_large_walkers)
+            and (move_rates[in_group.any(axis=0)] < threshold).all()
         ):
             discarded.add(group)
     return discarded
@@ -448,9 +449,9 @@ def plot_groups(labels, plot_data, ranges, discarded, config):
     Save a corner plot of the walker positions, colored by group.
 
     Each group gets its own color: its positions as points (at most
-    ``config.corner_max_points`` of them; larger and opaque for groups with
-    fewer than ``config.group_min_large_walkers`` walkers, so small groups
-    stay visible) and histograms each scaled to a maximum of 1 (see
+    ``config.corner_max_points`` of them; larger and opaque for small groups,
+    see `walker_groups.is_large()`, so they stay visible) and histograms each
+    scaled to a maximum of 1 (see
     `rescale_histograms()`); the legend gives each group's fraction of all
     positions and marks discarded groups.
 
@@ -502,9 +503,9 @@ def plot_groups(labels, plot_data, ranges, discarded, config):
             plot_density=False,
             plot_contours=False,
             data_kwargs=(
-                {"alpha": 1.0, "ms": 3.0}
-                if num_walkers < config.group_min_large_walkers
-                else {"alpha": 0.2, "ms": 1.0}
+                {"alpha": 0.2, "ms": 1.0}
+                if is_large(labels == group, config.group_min_large_walkers)
+                else {"alpha": 1.0, "ms": 3.0}
             ),
             hist_kwargs={"color": color},
         )
@@ -748,12 +749,13 @@ def main(config, main_chain=None):
     for group in range(labels.max() + 1):
         here = labels == group
         _logger.info(
-            "Group %d: %.3f of positions, %d walkers ever, %d always, "
-            "median move rate %.3f of all walkers' median%s.",
+            "Group %d: %.3f of positions, %d walkers ever, %d always, median "
+            "%g present, median move rate %.3f of all walkers' median%s.",
             group,
             here.mean(),
             here.any(axis=0).sum(),
             here.all(axis=0).sum(),
+            numpy.median(here.sum(axis=1)),
             numpy.median(move_rates[here.any(axis=0)])
             / numpy.median(move_rates),
             ": discarded" if group in discarded else "",
