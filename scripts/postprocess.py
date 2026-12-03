@@ -133,6 +133,18 @@ def parse_command_line():
         "markers in the corner plot.",
     )
     parser.add_argument(
+        "--stuck-max-log-mass",
+        type=float,
+        default=numpy.log(1e-3),
+        help="Walkers that stay in the smaller half of a split walkers do "
+        "not mix across, for the whole window, are stuck (discarded, and the "
+        "group split again without them) if a bound on the log of their "
+        "pocket's mass relative to the rest of the group is at most this: "
+        "their best log-probability minus that of the group's other walkers, "
+        "plus half the log ratio of the determinants of the covariances of "
+        "the group's and the other walkers' positions.",
+    )
+    parser.add_argument(
         "--walker-link-factor",
         type=float,
         default=1.5,
@@ -734,18 +746,21 @@ def main(config, main_chain=None):
 
     if main_chain is None:
         main_chain = MainChain(config)
-    positions = main_chain.positions
     _logger.info(
         "TIC %d: %d steps after burn-in %d (every %d), %d walkers.",
         config.tic_id,
-        positions.shape[0],
+        main_chain.positions.shape[0],
         config.burn_in,
         config.thin,
-        positions.shape[1],
+        main_chain.positions.shape[1],
     )
-    labels, coarse_labels, splits = find_groups(positions, config)
+    labels, coarse_labels, splits, stuck_groups = find_groups(
+        main_chain.positions, main_chain.log_prob, config
+    )
     move_rates = get_move_rates(main_chain.backend, config.burn_in)
-    discarded = find_discarded_groups(labels, move_rates, config)
+    discarded = find_discarded_groups(labels, move_rates, config).union(
+        stuck_groups
+    )
     for group in range(labels.max() + 1):
         here = labels == group
         _logger.info(

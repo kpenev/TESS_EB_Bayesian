@@ -167,7 +167,113 @@ def _count_crossings(in_group, in_second):
     )
 
 
-def _find_coarse_groups(positions, config):
+def _get_half_log_det(points, scale, eigenvalue_floor=1e-6):
+    """
+    Return half the log determinant of the covariance of scaled points.
+
+    Eigenvalues are floored, as in `walker_distances.whiten()`, so constant
+    parameters do not make it infinite.
+    """
+
+    eigenvalues = numpy.linalg.eigvalsh(
+        numpy.atleast_2d(numpy.cov((points / scale).T))
+    )
+    return 0.5 * float(
+        numpy.log(numpy.maximum(eigenvalues, eigenvalue_floor)).sum()
+    )
+
+
+def _find_stuck_residents(
+    positions, selected, in_second, log_prob, max_log_mass
+):
+    """
+    Return the stuck permanent residents of a split's smaller half, if any.
+
+    Permanent residents are walkers in the half (the one with fewer
+    positions) at every step of the window. They are stuck if a bound on the
+    log of their pocket's mass relative to the rest of the group is at most
+    ``max_log_mass``: (their best log-probability) - (the best of the group's
+    other walkers) + 1/2 [log det of the covariance of the group's positions
+    - that of the other walkers' positions], in the group's standardized
+    coordinates. It credits the pocket with the group's volume and compares
+    it with the rest's own; the volume term keeps a wide side with a lower
+    peak but comparable mass from being dropped (TEC-142 comments of
+    2026-12-02 and 2026-12-03 on stuck residents).
+
+    Args:
+        positions(array):    All walker positions, shape (steps, walkers,
+            parameters).
+
+        selected(array):    Which positions are in the group, shape (steps,
+            walkers).
+
+        in_second(array):    Which positions are in the split's second half
+            (same shape).
+
+        log_prob(array):    The log-probability of each position (same
+            shape).
+
+        max_log_mass(float):    The largest log mass bound of stuck walkers.
+
+    Returns:
+        (array, float) or None:    The stuck walkers and their log mass
+        bound, or None if the half has no permanent residents, nobody else is
+        in the group, or the bound is above ``max_log_mass``.
+    """
+
+    in_first = selected & ~in_second
+    smaller = in_second if in_second.sum() < in_first.sum() else in_first
+    residents = numpy.flatnonzero(smaller.all(axis=0))
+    others = selected.copy()
+    others[:, residents] = False
+    if residents.size == 0 or not others.any():
+        return None
+    scale = positions[selected].std(axis=0)
+    scale[scale == 0] = 1.0
+    log_mass = float(
+        log_prob[:, residents].max()
+        - log_prob[others].max()
+        + _get_half_log_det(positions[selected], scale)
+        - _get_half_log_det(positions[others], scale)
+    )
+    if log_mass > max_log_mass:
+        return None
+    return residents, log_mass
+
+
+def _test_split(positions, selected, in_second, log_prob, max_log_mass):
+    """
+    Return whether walkers mix across a split, and its stuck walkers if not.
+
+    Args:
+        positions(array):    All walker positions, shape (steps, walkers,
+            parameters).
+
+        selected(array):    Which positions are in the group, shape (steps,
+            walkers).
+
+        in_second(array):    Which of them are in the split's second half.
+
+        log_prob(array):    The log-probability of each position.
+
+        max_log_mass(float):    See `_find_stuck_residents()`.
+
+    Returns:
+        (MixingResult, (array, float) or None):    The mixing check (see
+        `walker_mixing.find_start_discard()`), and if walkers do not mix, the
+        stuck permanent residents of the smaller half with their log mass
+        bound (see `_find_stuck_residents()`), or None.
+    """
+
+    mixing = find_start_discard(selected, in_second)
+    if mixing.mixed:
+        return mixing, None
+    return mixing, _find_stuck_residents(
+        positions, selected, in_second, log_prob, max_log_mass
+    )
+
+
+def _find_coarse_groups(positions, log_prob, config):
     """
     Return the coarse group of every walker position (step 1a of TEC-142).
 
@@ -180,12 +286,29 @@ def _find_coarse_groups(positions, config):
     three in a row, if every run cut through it) is missed here;
     `_find_isolated_walkers()` catches it.
 
+    If walkers do not mix across a split, its smaller half's permanent
+    residents may be stuck (see `_find_stuck_residents()`). Then the split is
+    not kept, the stuck walkers are left out of all further tests of the
+    group, and the group is split again from scratch without them: the
+    remaining candidate splits were found with them in it (TEC-142 comment of
+    2026-12-03 on stuck residents).
+
+    A split walkers do not mix across is also not kept if either half is
+    usually empty (a median number of walkers present over the window of
+    zero): such a half is a passage that walkers of a neighbouring group cross
+    on brief excursions, entering and leaving from outside the group, so its
+    missing crossings say nothing about separation (TEC-142 comment of
+    2026-12-03 on occupied halves).
+
     Args:
         positions(array):    The walker positions after the burn-in, shape
             (steps, walkers, parameters).
 
-        config:    The command line configuration (the ``group_*`` options
-            and ``seed``).
+        log_prob(array):    The log-probability of each position, shape
+            (steps, walkers).
+
+        config:    The command line configuration (the ``group_*`` options,
+            ``stuck_max_log_mass`` and ``seed``).
 
     Returns:
         (array, [dict]):
@@ -193,20 +316,26 @@ def _find_coarse_groups(positions, config):
             record of each split tested for mixing, with the entries of
             `_bisect()` other than ``in_second`` and: ``group``: the group
             split; ``new_group``: the group of its second half; ``walkers``:
-            the numbers of walkers ever in each half; ``mixing``: the
-            `MixingResult`; ``kept``: whether the group was split. Replaying
-            the kept splits in order, each classifying the points currently
-            in its group, reproduces the labels.
+            the numbers of walkers ever in each half; ``occupied``: the median
+            number of walkers present in each half; ``stuck``: the stuck
+            walkers found at this split and their log mass bound, or None;
+            ``mixing``: the `MixingResult`; ``kept``: whether the group was
+            split (never if stuck walkers were found or a half is usually
+            empty). Replaying the kept splits
+            in order, each classifying the points currently in its group,
+            reproduces the labels, except those of walkers found stuck at an
+            earlier split (`find_groups()` gives them their own groups).
     """
 
     rng = numpy.random.default_rng(config.seed)
     labels = numpy.zeros(positions.shape[:2], dtype=int)
+    stuck = numpy.zeros(positions.shape[1], dtype=bool)
     num_groups = 1
     pending = [0]
     tested = []
     while pending:
         group = pending.pop()
-        selected = labels == group
+        selected = (labels == group) & ~stuck
         if selected.any(axis=0).sum() < config.group_min_split_walkers:
             continue
         splits, lowest_dip = _bisect(positions, selected, rng, config)
@@ -218,7 +347,13 @@ def _find_coarse_groups(positions, config):
             )
         for split in splits:
             in_second = split.pop("in_second")
-            mixing = find_start_discard(selected, in_second)
+            split["mixing"], split["stuck"] = _test_split(
+                positions,
+                selected,
+                in_second,
+                log_prob,
+                config.stuck_max_log_mass,
+            )
             split.update(
                 group=group,
                 new_group=num_groups,
@@ -226,10 +361,25 @@ def _find_coarse_groups(positions, config):
                     int((selected & ~in_second).any(axis=0).sum()),
                     int(in_second.any(axis=0).sum()),
                 ),
-                mixing=mixing,
-                kept=not mixing.mixed,
+                # A half usually empty is passed through, not a basin: its
+                # missing crossings only say its visitors come from elsewhere.
+                occupied=(
+                    float(numpy.median((selected & ~in_second).sum(axis=1))),
+                    float(numpy.median(in_second.sum(axis=1))),
+                ),
+            )
+            split["kept"] = (
+                not split["mixing"].mixed
+                and split["stuck"] is None
+                and min(split["occupied"]) > 0
             )
             tested.append(split)
+            if split["stuck"] is not None:
+                # The candidate splits were found with the stuck walkers in
+                # the group: split it again from scratch without them.
+                stuck[split["stuck"][0]] = True
+                pending.append(group)
+                break
             if split["kept"]:
                 labels[in_second] = num_groups
                 pending.extend((group, num_groups))
@@ -368,7 +518,25 @@ def _find_isolated_walkers(positions, labels, config):
     return new_labels, isolated
 
 
-def find_groups(positions, config):
+def _describe_outcome(split, thin):
+    """Return how the log describes what became of a split tested in 1a."""
+
+    if split["kept"]:
+        return f"not mixed, kept as {split['group']} | {split['new_group']}"
+    if split["stuck"] is not None:
+        return (
+            f"not mixed, but walkers {split['stuck'][0].tolist()} are stuck: "
+            f"group {split['group']} was split again without them"
+        )
+    if not split["mixing"].mixed:
+        return (
+            "not mixed, but a half is usually empty (median walkers present "
+            f"{split['occupied'][0]:g} | {split['occupied'][1]:g}): not kept"
+        )
+    return f"mixed after discarding {split['mixing'].discard * thin} steps"
+
+
+def find_groups(positions, log_prob, config):
     """
     Return the group of every walker position, logging how it was found.
 
@@ -376,18 +544,32 @@ def find_groups(positions, config):
         positions(array):    The walker positions after the burn-in, shape
             (steps, walkers, parameters).
 
+        log_prob(array):    The log-probability of each position, shape
+            (steps, walkers).
+
         config:    The command line configuration (the ``group_*`` and
-            ``walker_*`` options, ``seed`` and ``thin``).
+            ``walker_*`` options, ``stuck_max_log_mass``, ``seed`` and
+            ``thin``).
 
     Returns:
-        (array, array, [dict]):
+        (array, array, [dict], [int]):
             The group of each position, shape (steps, walkers), its coarse
-            group (before isolated walkers got their own groups), and the
-            record of each split tested (see `_find_coarse_groups()`).
+            group (before isolated and stuck walkers got their own groups),
+            the record of each split tested (see `_find_coarse_groups()`),
+            and the groups of stuck walkers, which are to be discarded.
     """
 
-    coarse_labels, splits = _find_coarse_groups(positions, config)
+    coarse_labels, splits = _find_coarse_groups(positions, log_prob, config)
     for split in splits:
+        if split["stuck"] is not None:
+            _logger.info(
+                "Split of group %d: walkers %s stay in its smaller half for "
+                "the whole window, with a log mass bound of %.1f relative to "
+                "the rest of the group: stuck.",
+                split["group"],
+                split["stuck"][0].tolist(),
+                split["stuck"][1],
+            )
         _logger.info(
             "Split of group %d (%d | %d walkers ever): dip %.2f, %.2g "
             "crossings per position, thinning %d steps, burn-in %.3g steps "
@@ -403,14 +585,17 @@ def find_groups(positions, config):
             split["mixing"].fit.get_share_error(),
             split["mixing"].drift,
             split["mixing"].drift_error,
-            (
-                f"not mixed, kept as {split['group']} | {split['new_group']}"
-                if split["kept"]
-                else "mixed after discarding "
-                f"{split['mixing'].discard * config.thin} steps"
-            ),
+            _describe_outcome(split, config.thin),
         )
-    labels, isolated = _find_isolated_walkers(positions, coarse_labels, config)
+    # Stuck walkers are in no coarse group for 1b, which would otherwise
+    # isolate them too; they get their own groups below.
+    stuck_walkers = [
+        split["stuck"][0] for split in splits if split["stuck"] is not None
+    ]
+    hidden = coarse_labels.copy()
+    if stuck_walkers:
+        hidden[:, numpy.concatenate(stuck_walkers)] = -1
+    labels, isolated = _find_isolated_walkers(positions, hidden, config)
     for group in isolated:
         _logger.info(
             "Isolated walkers %s of group %d -> group %d (closest approach "
@@ -420,7 +605,14 @@ def find_groups(positions, config):
             group["group"],
             group["separation"],
         )
-    return labels, coarse_labels, splits
+    stuck_groups = []
+    for walkers in stuck_walkers:
+        stuck_groups.append(int(labels.max()) + 1)
+        labels[:, walkers] = stuck_groups[-1]
+        _logger.info(
+            "Stuck walkers %s -> group %d.", walkers.tolist(), stuck_groups[-1]
+        )
+    return labels, coarse_labels, splits, stuck_groups
 
 
 def is_large(in_group, min_walkers):
