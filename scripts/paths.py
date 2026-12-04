@@ -45,6 +45,10 @@ samples = path.join(results_dir, "samples", "tess{tic_id:d}_samples.h5")
 samples_seeded = path.join(
     results_dir, "samples_seeded", "tess{tic_id:d}_samples.h5"
 )
+# The results of post-processing a chain (postprocess.py).
+postprocess = path.join(
+    results_dir, "postprocess", "tess{tic_id:d}_postprocess.h5"
+)
 release = path.join(results_dir, "release", "tess{tic_id:d}.fits")
 convergence_pickle = path.join(
     results_dir, "archived", "tess{tic_id:d}_archived.pkl"

@@ -33,7 +33,7 @@ from local_chain import (
     resolve_small_groups,
 )
 from main_chain import MainChain
-from paths import results_dir, samples as samples_fname
+from paths import postprocess as postprocess_fname, samples as samples_fname
 from postprocess_results import get_error_parts, write_results
 from regions import build_region_rule
 from sample_params import SampleParams
@@ -311,9 +311,7 @@ def parse_command_line():
     )
     parser.add_argument(
         "--postprocess-fname-pattern",
-        default=path.join(
-            results_dir, "postprocess", "tess{tic_id:d}_postprocess.h5"
-        ),
+        default=postprocess_fname,
         help="The post-processing file, with ``{tic_id}`` substituted. It "
         "holds the local chains, resumed from it on a rerun, and the results; "
         "it is updated in place, never recreated.",
