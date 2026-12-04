@@ -227,8 +227,9 @@ def write_results(fname, provenance, labels, regions, budget):
 
         provenance(dict):    The root's attributes: ``tic_id``,
             ``chain_file``, ``chain_steps`` (the chain's length when
-            post-processed), ``burn_in``, ``thin``, ``seed``, ``git_hash`` and
-            ``converged``.
+            post-processed), ``burn_in``, ``thin``, ``seed``, ``git_hash``,
+            ``converged`` and ``stop_reason`` (why the automatic extensions
+            stopped: "converged", or what the review is for).
 
         labels(array):    The region of each main-chain position after the
             burn-in (thinned), shape (steps, walkers); positions in no region
@@ -236,11 +237,13 @@ def write_results(fname, provenance, labels, regions, budget):
             in ``regions``.
 
         regions(dict):    For each region, its attributes (``weight``,
-            ``log_evidence``, the errors, ``chain_fraction``, ``large``, and
-            ``discard``, or ``local_chain`` with ``local_chain_verdict`` and
-            ``pessimistic_weight``, NaN unless the chain is unresolved) and,
-            for large regions, ``convergence``: (quantity, level, value,
-            error, converged) per quantile.
+            ``log_evidence``, the errors, ``chain_fraction``, ``large``,
+            ``draw_batches`` per half of its bridge, and ``discard``, or
+            ``local_chain`` with ``local_chain_steps``,
+            ``local_chain_verdict`` and ``pessimistic_weight``, NaN unless
+            the chain is unresolved) and, for large regions,
+            ``convergence``: (quantity, level, value, error, converged) per
+            quantile.
 
         budget([QuantileBudget]):    The error budget of each quantile of the
             combined posterior (see `error_budget.get_budget()`), written as

@@ -157,7 +157,7 @@ def get_weights(log_evidences, errors):
     )
 
 
-def cross_fit_regions(main_chain, rule, regions, config):
+def cross_fit_regions(main_chain, rule, regions, config, batches=None):
     """
     Return the cross-fitted bridge estimate of each region's log evidence.
 
@@ -179,9 +179,16 @@ def cross_fit_regions(main_chain, rule, regions, config):
             ``postprocess_fname_pattern``, ``tic_id`` and the ``bridge_*``
             options).
 
+        batches(dict):    How many batches of ``config.bridge_draws`` draws
+            per half each region gets (automatic extensions add more); 1 for
+            regions not listed.
+
     Returns:
         dict:    The `bridge_sampling.CrossFitEstimate` of each region.
     """
+
+    if batches is None:
+        batches = {}
 
     fname = config.postprocess_fname_pattern.format(tic_id=config.tic_id)
     makedirs(path.dirname(fname) or ".", exist_ok=True)
@@ -211,7 +218,12 @@ def cross_fit_regions(main_chain, rule, regions, config):
                     rule=rule,
                     evaluate=evaluate,
                 ),
-                RegionDraws(fname, region, config.seed, num_batches=1),
+                RegionDraws(
+                    fname,
+                    region,
+                    config.seed,
+                    num_batches=batches.get(region, 1),
+                ),
                 config,
             )
     return estimates
@@ -271,6 +283,35 @@ def combine_estimates(estimates, chain_fractions):
     return masses
 
 
+def get_bridge_samples(main_chain, rule, chain_labels, small_samples):
+    """
+    Return each region's samples, as bridge sampling takes them.
+
+    A large region's samples are the main-chain positions with its label
+    after its start discard; a small region's are its confined local chain's
+    kept samples (see `estimate_region_masses()`).
+
+    Args:
+        main_chain, rule, chain_labels, small_samples:    See
+            `estimate_region_masses()`.
+
+    Returns:
+        (dict, dict):    The samples of each region (see
+        `get_chain_region()`), and the fraction of main-chain positions with
+        its label.
+    """
+
+    labels, discards = chain_labels
+    regions = {
+        region: get_chain_region(main_chain, labels, region, discards[region])
+        for region in rule.large_regions
+    }
+    regions.update(small_samples)
+    return regions, {
+        region: float((labels == region).mean()) for region in regions
+    }
+
+
 def estimate_region_masses(
     main_chain, rule, chain_labels, small_samples, config
 ):
@@ -308,15 +349,9 @@ def estimate_region_masses(
             the main chain mixed).
     """
 
-    labels, discards = chain_labels
-    regions = {
-        region: get_chain_region(main_chain, labels, region, discards[region])
-        for region in rule.large_regions
-    }
-    regions.update(small_samples)
-    chain_fractions = {
-        region: float((labels == region).mean()) for region in regions
-    }
+    regions, chain_fractions = get_bridge_samples(
+        main_chain, rule, chain_labels, small_samples
+    )
     if len(regions) == 1:
         (region,) = regions
         _logger.info("Region %d is the only one: weight 1.", region)

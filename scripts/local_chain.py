@@ -241,13 +241,15 @@ def find_leak(local_positions, typical_regions):
     return None
 
 
-def start_local_chain(group, log_likelihood, rng, config):
+def start_local_chain(group, log_likelihood, rng, config, extend=False):
     """
     Return the backend of a group's local chain and its starting walkers.
 
     A new local chain records its provenance (see `run_local_chain()`). An
     existing one is resumed (starting walkers None), unless it already has a
-    final verdict, which is returned instead of the starting walkers.
+    final verdict, which is returned instead of the starting walkers; with
+    ``extend``, a converged chain is resumed too (a chain declared converged
+    by hand never is).
 
     Args:
         group(dict):    See `run_local_chain()`.
@@ -258,6 +260,8 @@ def start_local_chain(group, log_likelihood, rng, config):
         rng(numpy.random.Generator):    Chooses the starting walkers.
 
         config:    The command line configuration.
+
+        extend(bool):    Whether to resume a converged chain.
 
     Returns:
         (HDFBackend, array or None or str):
@@ -276,7 +280,8 @@ def start_local_chain(group, log_likelihood, rng, config):
             backend.iteration,
             verdict,
         )
-        return backend, (None if verdict == "unresolved" else verdict)
+        resume = verdict == "unresolved" or (extend and verdict == "converged")
+        return backend, (None if resume else verdict)
     walkers = get_starting_walkers(
         group["positions"], config.local_chain_walkers, rng
     )
@@ -295,7 +300,7 @@ def start_local_chain(group, log_likelihood, rng, config):
     return backend, walkers
 
 
-def run_local_chain(group, in_region, log_likelihood, config):
+def run_local_chain(group, in_region, log_likelihood, config, extend=False):
     """
     Run or resume one group's local chain, confined to its region.
 
@@ -329,6 +334,12 @@ def run_local_chain(group, in_region, log_likelihood, config):
 
         config:    The command line configuration.
 
+        extend(bool):    Whether this is an automatic extension (TEC-142
+            comment of 2026-12-03 on the extensions): a converged chain is
+            resumed too, and every block of this call is run, more samples
+            being the point; the verdict is then that of the last block's
+            test.
+
     Returns:
         str:    The verdict.
     """
@@ -341,7 +352,9 @@ def run_local_chain(group, in_region, log_likelihood, config):
         check_likelihood(
             log_likelihood, group["positions"], group["log_prob"], pool
         )
-        backend, state = start_local_chain(group, log_likelihood, rng, config)
+        backend, state = start_local_chain(
+            group, log_likelihood, rng, config, extend
+        )
         if isinstance(state, str):
             return state
         confined = ConfinedLogProbability(
@@ -366,20 +379,23 @@ def run_local_chain(group, in_region, log_likelihood, config):
                 get_quantities(backend.get_blobs(), backend.get_log_prob()),
                 config.convergence_quantiles,
             )
-            num_converged = sum(test.mixing.mixed for test in convergence.tests)
             _logger.info(
                 "Local chain %s: %d steps, %d of %d quantiles converged after "
                 "discarding %d steps, %.3f of the points evaluated outside the "
                 "region.",
                 repr(group["chain_name"]),
                 backend.iteration,
-                num_converged,
+                sum(test.mixing.mixed for test in convergence.tests),
                 len(convergence.tests),
                 convergence.discard,
                 confined.get_outside_fraction(),
             )
-            if num_converged == len(convergence.tests):
-                verdict = "converged"
+            verdict = (
+                "converged"
+                if all(test.mixing.mixed for test in convergence.tests)
+                else "unresolved"
+            )
+            if verdict == "converged" and not extend:
                 break
     with h5py.File(group["fname"], "a") as local_file:
         chain_group = local_file[group["chain_name"]]
@@ -607,6 +623,69 @@ def merge_small_regions(region_samples, labels, config):
     return merged_labels, merged_samples
 
 
+def run_small_region(main_chain, grouping, region, config, extend=False):
+    """
+    Run or resume one small region's local chain, and return its samples.
+
+    Args:
+        main_chain(MainChain):    The main chain's window and the function
+            it sampled.
+
+        grouping((array, RegionRule)):    The group of each position of
+            ``main_chain.positions``, shape (steps, walkers), and the rule
+            assigning points to regions.
+
+        region(int):    The small region (its group's label).
+
+        config:    The command line configuration.
+
+        extend(bool):    See `run_local_chain()`.
+
+    Returns:
+        (str, dict, int):
+            The local chain's verdict; the region's samples, the chain's
+            steps after its stored discard, in the form bridge sampling
+            takes them (see `bridge_sampling.cross_fit_log_evidence()`): one
+            row per sample of "positions", "log_prob" and "walkers" (the
+            local chain's); and the chain's total number of steps.
+    """
+
+    labels, rule = grouping
+    group_input = get_group_input(
+        labels == region, main_chain.positions, main_chain.log_prob, config
+    )
+    verdict = run_local_chain(
+        group_input,
+        lambda points: rule.classify(points) == region,
+        main_chain.log_probability,
+        config,
+        extend,
+    )
+    _logger.info(
+        "Group %d (walkers %s): local chain %s.",
+        region,
+        group_input["walkers"],
+        verdict,
+    )
+    local_chain = get_backend(group_input, read_only=True)
+    with h5py.File(group_input["fname"], "r") as local_file:
+        discard = int(local_file[group_input["chain_name"]].attrs["discard"])
+    kept = local_chain.get_log_prob(discard=discard)
+    return (
+        verdict,
+        {
+            "positions": local_chain.get_chain(discard=discard).reshape(
+                kept.size, -1
+            ),
+            "log_prob": kept.flatten(),
+            "walkers": numpy.broadcast_to(
+                numpy.arange(kept.shape[1]), kept.shape
+            ).flatten(),
+        },
+        local_chain.iteration,
+    )
+
+
 def resolve_small_groups(main_chain, labels, rule, config):
     """
     Run the local chains of the small regions, each confined to its region.
@@ -650,36 +729,9 @@ def resolve_small_groups(main_chain, labels, rule, config):
     verdicts = {}
     region_samples = {}
     for group in rule.small_regions:
-        group_input = get_group_input(
-            labels == group, main_chain.positions, main_chain.log_prob, config
-        )
-        verdicts[group] = run_local_chain(
-            group_input,
-            lambda points, group=group: rule.classify(points) == group,
-            main_chain.log_probability,
-            config,
-        )
-        _logger.info(
-            "Group %d (walkers %s): local chain %s.",
-            group,
-            group_input["walkers"],
-            verdicts[group],
-        )
-        local_chain = get_backend(group_input, read_only=True)
-        with h5py.File(group_input["fname"], "r") as local_file:
-            discard = int(
-                local_file[group_input["chain_name"]].attrs["discard"]
-            )
-        kept = local_chain.get_log_prob(discard=discard)
-        region_samples[group] = {
-            "positions": local_chain.get_chain(discard=discard).reshape(
-                kept.size, -1
-            ),
-            "log_prob": kept.flatten(),
-            "walkers": numpy.broadcast_to(
-                numpy.arange(kept.shape[1]), kept.shape
-            ).flatten(),
-        }
+        verdicts[group], region_samples[group] = run_small_region(
+            main_chain, (labels, rule), group, config
+        )[:2]
     unresolved = sorted(
         group for group, verdict in verdicts.items() if verdict == "unresolved"
     )

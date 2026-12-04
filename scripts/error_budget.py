@@ -69,7 +69,9 @@ QuantileBudget = namedtuple(
         "value",
         "error",
         "error_upper",
+        "error_unlimited_draws",
         "error_unlimited",
+        "variances",
         "chain_errors",
         "converged",
     ],
@@ -87,8 +89,16 @@ Attributes:
     error_upper(float):    sigma_F with the upper bound of each e_r (for
         automatic extensions).
 
+    error_unlimited_draws(float):    sigma_F with unlimited draws but the
+        current local chains (upper bounds).
+
     error_unlimited(float):    sigma_F with unlimited draws and local-chain
         steps (upper bounds), i.e. what no automatic extension can reduce.
+
+    variances(dict):    For each region, its contribution to sigma_F^2
+        (upper bounds) in three parts: (``draw``, ``local``, ``fixed``),
+        reduced by more draws, by more local-chain steps (small regions), and
+        only by more main-chain sampling (large regions).
 
     chain_errors(dict):    For each region, (F_r(x_q), sigma_r, whether its
         indicator mixes, the steps discarded beyond the region's discard);
@@ -214,66 +224,84 @@ def get_budget(regions, levels, max_error, small_regions=()):
         [QuantileBudget]:    One per quantity and level.
     """
 
-    budget = []
-    for name in next(iter(regions.values())).quantities:
-        for level in levels:
-            value, chain_errors = _find_quantile(regions, name, level)
-            # A region whose local chain is unresolved counts at its worst.
-            for label, region in regions.items():
-                if region.pessimistic_weight is not None:
-                    share, _, _, later = chain_errors[label]
-                    chain_errors[label] = (
-                        share,
-                        max(share, 1 - share),
-                        False,
-                        later,
-                    )
-            # Per region: weight, F_r - q, sigma_r, and e_r (lower, upper and
-            # with unlimited draws and local-chain steps).
-            terms = [
-                (
-                    (
-                        region.weight
-                        if region.pessimistic_weight is None
-                        else region.pessimistic_weight
-                    ),
-                    chain_errors[label][0] - level,
-                    chain_errors[label][1],
-                    region.log_z_errors["lower"],
-                    region.log_z_errors["upper"],
-                    region.log_z_errors["samples_upper"],
-                    label in small_regions,
-                )
-                for label, region in regions.items()
-            ]
-            error = get_combined_error(
-                (weight, offset, sigma, lower)
-                for weight, offset, sigma, lower, _, _, _ in terms
-            )
-            budget.append(
-                QuantileBudget(
-                    name,
-                    level,
-                    value,
-                    error,
-                    get_combined_error(
-                        (weight, offset, sigma, upper)
-                        for weight, offset, sigma, _, upper, _, _ in terms
-                    ),
-                    get_combined_error(
-                        (
-                            weight,
-                            offset,
-                            0.0 if small else sigma,
-                            0.0 if small else samples,
-                        )
-                        for weight, offset, sigma, _, _, samples, small in terms
-                    ),
-                    chain_errors,
-                    bool(error <= max_error),
-                )
-            )
-    return budget
+    return [
+        _get_quantile_budget(regions, name, level, max_error, small_regions)
+        for name in next(iter(regions.values())).quantities
+        for level in levels
+    ]
+
+
+def _get_quantile_budget(regions, name, level, max_error, small_regions):
+    """Return the `QuantileBudget` of one quantile, see `get_budget()`."""
+
+    value, chain_errors = _find_quantile(regions, name, level)
+    # A region whose local chain is unresolved counts at its worst.
+    for label, region in regions.items():
+        if region.pessimistic_weight is not None:
+            share, _, _, later = chain_errors[label]
+            chain_errors[label] = (share, max(share, 1 - share), False, later)
+    lower = 0.0
+    variances = {}
+    for label, region in regions.items():
+        variance, variances[label] = _get_region_variances(
+            region, chain_errors[label][:2], level, label in small_regions
+        )
+        lower += variance
+    totals = numpy.sum(list(variances.values()), axis=0)
+    return QuantileBudget(
+        name,
+        level,
+        value,
+        numpy.sqrt(lower),
+        numpy.sqrt(totals.sum()),
+        numpy.sqrt(totals[1] + totals[2]),
+        numpy.sqrt(totals[2]),
+        variances,
+        chain_errors,
+        bool(numpy.sqrt(lower) <= max_error),
+    )
+
+
+def _get_region_variances(region, chain_error, level, small):
+    """
+    Return a region's contribution to sigma_F^2 at a quantile.
+
+    sigma_F^2 = sum_r w_r^2 (sigma_r^2 + (F_r - q)^2 e_r^2); with the upper
+    bound of e_r, e_r^2 is the sum of its draw part D_r^2 and its sample part
+    S_r^2.
+
+    Args:
+        region(RegionSamples):    The region.
+
+        chain_error((float, float)):    F_r(x_q) and sigma_r.
+
+        level(float):    q.
+
+        small(bool):    Whether the region is sampled by a local chain, so
+            that more local-chain steps reduce sigma_r and S_r.
+
+    Returns:
+        (float, (float, float, float)):    The contribution with the lower
+        bound of e_r (the verdict), and with the upper bound in three parts
+        (see `QuantileBudget.variances`): the draw part w_r^2 (F_r - q)^2
+        D_r^2, and the rest w_r^2 (sigma_r^2 + (F_r - q)^2 S_r^2), as the
+        local part of a small region or the fixed part of a large one.
+    """
+
+    weight = (
+        region.weight
+        if region.pessimistic_weight is None
+        else region.pessimistic_weight
+    )
+    share, sigma = chain_error
+    offset = share - level
+    errors = region.log_z_errors
+    rest = weight**2 * (sigma**2 + offset**2 * errors["samples_upper"] ** 2)
+    return weight**2 * (sigma**2 + offset**2 * errors["lower"] ** 2), (
+        weight**2 * offset**2 * errors["draws"] ** 2,
+        rest if small else 0.0,
+        0.0 if small else rest,
+    )
 
 
 def _describe_region_error(region, errors, thin):
@@ -327,19 +355,4 @@ def log_budget(budget, tic_id, thin):
         "TIC %d has %sconverged.",
         tic_id,
         "" if all(row.converged for row in budget) else "not ",
-    )
-
-
-def get_combined_error(terms):
-    """
-    Return sigma_F from each region's (weight, F_r - q, sigma_r, e_r).
-
-    sigma_F^2 = sum_r w_r^2 (sigma_r^2 + (F_r - q)^2 e_r^2).
-    """
-
-    return numpy.sqrt(
-        sum(
-            weight**2 * (sigma**2 + offset**2 * log_z_error**2)
-            for weight, offset, sigma, log_z_error in terms
-        )
     )
