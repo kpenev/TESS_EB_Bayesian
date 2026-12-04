@@ -34,6 +34,7 @@ from hacked_emcee_hdf5_backend import HDFBackend, CorruptSamplesError
 from log_likelihood import SampleParams, LogLikelihood
 from binary_parameters import BinaryParams
 from log_likelihood_priors import LogLikelihoodPriorsOnly
+from mode_hops import default_mode_hops, get_mode_hops
 from paths import results_dir, samples as samples_fname_pattern
 from find_starting_positions import (
     FindStartingPositions,
@@ -254,16 +255,23 @@ def parse_command_line():
     parser.add_argument(
         "--mode-hop-fraction",
         type=float,
-        default=0.1,
+        default=None,
         help="Fraction of steps that use the ``--mode-hop-move`` instead of "
         "the stretch move, to let walkers jump between separated solutions "
-        "(e.g. young and old) in proportion to their posterior mass.",
+        "(e.g. young and old) in proportion to their posterior mass. Each "
+        "chain segment records it (see `get_mode_hops()`): unless given, a "
+        "resumed segment keeps its own, a segment after a restart takes the "
+        "previous one's, and a new chain takes "
+        f"{default_mode_hops['fraction']:g}; given and different from a "
+        "resumed segment's, it is an error.",
     )
     parser.add_argument(
         "--mode-hop-move",
         choices=["family-mixture", "differential-evolution"],
-        default="family-mixture",
-        help="The move used for the ``--mode-hop-fraction`` of steps. "
+        default=None,
+        help="The move used for the ``--mode-hop-fraction`` of steps, "
+        "recorded like it (a new chain takes "
+        f"{default_mode_hops['move']}). "
         "``family-mixture`` proposes each walker independently from an equal "
         "weight mixture of the family proposals saved by initial_walkers.py "
         "in the samples file (Metropolis-Hastings with the proposal density "
@@ -783,18 +791,24 @@ def check_log_likelihood_consistency(backend, log_likelihood, config):
 
 def get_moves(config, samples_fname):
     """
-    Return the emcee moves (with weights) per the configuration.
+    Return the emcee moves (with weights) of the current chain segment.
 
-    The stretch move is used for all but ``config.mode_hop_fraction`` of
-    steps, which use the move selected by ``config.mode_hop_move``. The
-    ``family-mixture`` move proposes from the family proposals saved in the
-    samples file by initial_walkers.py.
+    The stretch move is used for all but the mode-hop fraction of steps,
+    which use the mode-hop move (both as recorded for the segment, see
+    `get_mode_hops()`). The ``family-mixture`` move proposes from the family
+    proposals saved in the samples file by initial_walkers.py.
     """
 
-    if config.mode_hop_move == "differential-evolution":
+    mode_hops = get_mode_hops(samples_fname, config)
+    _logger.info(
+        "Mode hops: %s for a fraction %g of steps.",
+        mode_hops["move"],
+        mode_hops["fraction"],
+    )
+    if mode_hops["move"] == "differential-evolution":
         mode_hop = DEMove(gamma0=1.0)
     else:
-        assert config.mode_hop_move == "family-mixture"
+        assert mode_hops["move"] == "family-mixture"
         proposals = load_proposals(samples_fname)
         _logger.info(
             "Mode hops propose from a mixture of %d family proposals.",
@@ -802,8 +816,8 @@ def get_moves(config, samples_fname):
         )
         mode_hop = MHMove(FamilyMixtureProposal(proposals))
     return [
-        (StretchMove(), 1.0 - config.mode_hop_fraction),
-        (mode_hop, config.mode_hop_fraction),
+        (StretchMove(), 1.0 - mode_hops["fraction"]),
+        (mode_hop, mode_hops["fraction"]),
     ]
 
 
