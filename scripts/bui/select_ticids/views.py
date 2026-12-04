@@ -236,7 +236,12 @@ class TICIdSelectorView(View):
             match_plot = or_(
                 *(
                     RenderedTable.plot == plot_type
-                    for plot_type in ["best", "convergence", "starting"]
+                    for plot_type in [
+                        "best",
+                        "convergence",
+                        "corner",
+                        "starting",
+                    ]
                 )
             )
         elif mode == "prepare":

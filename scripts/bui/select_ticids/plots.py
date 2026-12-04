@@ -18,6 +18,7 @@ import matplotlib
 from matplotlib import pyplot
 from sqlalchemy import select, or_, and_
 from configargparse import ArgumentParser, DefaultsFormatter
+import numpy
 from numpy.random import randint, seed
 import h5py
 
@@ -34,6 +35,11 @@ from paths import (
     render_dir as default_render_dir,
 )
 from exclude_data import exclude_data
+from main_chain import MainChain
+from postprocess import (
+    parse_command_line as parse_postprocess_args,
+    plot_main_chain,
+)
 from postprocess_figure import draw_results, get_parameter_summary
 from postprocess_results import read_results
 
@@ -211,6 +217,67 @@ def maximized(tic_id, fname=None):
     return best(tic_id, fname, show_lstsq=True)
 
 
+def corner(tic_id, fname):
+    """
+    Draw the corner plot of the main chain's positions, colored by group.
+
+    The groups are those of the target's post-processing (the labels in its
+    post-processing file, with its burn-in, thinning and seed); the positions
+    are read from the samples file (see `postprocess.plot_main_chain()`).
+    Groups that are not regions were discarded. Only rendered to a file; an
+    existing plot is kept if drawn after the post-processing file last
+    changed.
+
+    Returns:
+        str:    The figure as base64-encoded PNG.
+
+    Raises:
+        RuntimeError:    If the chain grew since it was post-processed.
+    """
+
+    results_fname = postprocess_fname_template.format(tic_id=tic_id)
+    if not (
+        path.exists(fname)
+        and path.getmtime(fname) > path.getmtime(results_fname)
+    ):
+        with h5py.File(results_fname, "r") as results:
+            provenance = dict(results.attrs)
+            labels = results["labels"][()]
+        config = parse_postprocess_args(
+            [
+                str(tic_id),
+                "--burn-in",
+                str(provenance["burn_in"]),
+                "--thin",
+                str(provenance["thin"]),
+                "--seed",
+                str(provenance["seed"]),
+                "--samples-fname-pattern",
+                samples_fname_template,
+                "--corner-plot-fname",
+                fname,
+            ]
+        )
+        main_chain = MainChain(config)
+        if main_chain.backend.iteration != provenance["chain_steps"]:
+            raise RuntimeError(
+                f"TIC {tic_id}: the chain has {main_chain.backend.iteration} "
+                f"steps, but was post-processed at {provenance['chain_steps']}"
+                ": post-process again."
+            )
+        makedirs(path.dirname(fname), exist_ok=True)
+        plot_main_chain(
+            main_chain,
+            labels,
+            set(numpy.unique(labels).tolist()).difference(
+                provenance["regions"].tolist()
+            ),
+            config,
+        )
+    with open(fname, "rb") as plot_file:
+        return b64encode(plot_file.read()).decode("utf-8")
+
+
 def convergence(tic_id, fname=None):
     """
     Draw the post-processing review figure of a target (TEC-150).
@@ -371,12 +438,19 @@ def get_tics_to_render(config):
             ).scalars()
         )[config.start :]
 
-    if config.plot_type == "convergence":
-        # Drawn from the post-processing file alone.
+    if config.plot_type in ["convergence", "corner"]:
+        # Drawn from the post-processing file (and the corner plot from the
+        # samples file too).
         tic_id_list = [
             tic_id
             for tic_id in tic_id_list
             if path.exists(postprocess_fname_template.format(tic_id=tic_id))
+            and (
+                config.plot_type == "convergence"
+                or path.exists(
+                    config.samples_fname_template.format(tic_id=tic_id)
+                )
+            )
         ]
         print(f"{len(tic_id_list)} TICs with post-processing results")
     elif config.plot_type in ["starting", "best", "maximized"]:

@@ -241,9 +241,10 @@ def draw_results(results, max_error=0.01, max_axis_errors=5):
         for region, attributes in sorted(results["regions"].items())
         if attributes.get("large")
     ]
+    # By group number, as in the corner plot of the groups.
     colors = {
-        region: group_colors[index % len(group_colors)]
-        for index, region in enumerate(sorted(results["regions"]))
+        region: group_colors[region % len(group_colors)]
+        for region in results["regions"]
     }
     figure, axes = pyplot.subplots(
         len(large) + 1,

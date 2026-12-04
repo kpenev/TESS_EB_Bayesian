@@ -37,6 +37,7 @@ from local_chain import (
 )
 from main_chain import MainChain
 from paths import postprocess as postprocess_fname, samples as samples_fname
+from postprocess_figure import group_colors
 from postprocess_results import (
     get_error_parts,
     write_parameters,
@@ -49,8 +50,14 @@ from walker_groups import find_groups, is_large
 _logger = logging.getLogger(__name__)
 
 
-def parse_command_line():
-    """Return the command line configuration."""
+def parse_command_line(args=None):
+    """
+    Return the command line configuration.
+
+    Args:
+        args([str] or None):    The arguments to parse instead of the
+            command line's (e.g. to get the defaults elsewhere).
+    """
 
     parser = ArgumentParser(
         description=__doc__,
@@ -373,7 +380,7 @@ def parse_command_line():
         help="Draw at most this many points of each group in the corner "
         "plot (chosen at random), so small groups stay visible.",
     )
-    return parser.parse_args()
+    return parser.parse_args(args)
 
 
 def get_move_rates(backend, burn_in, chunk_size=1000):
@@ -552,8 +559,8 @@ def plot_groups(labels, plot_data, ranges, discarded, config):
             indices = numpy.tile(
                 indices, len(plot_data.columns) // indices.size + 1
             )
-        # The default color cycle (wraps around).
-        color = f"C{group}"
+        # The groups' colors of the review figure (wrap around).
+        color = group_colors[group % len(group_colors)]
         figure = corner(
             plot_data.iloc[indices].to_numpy(),
             fig=figure,

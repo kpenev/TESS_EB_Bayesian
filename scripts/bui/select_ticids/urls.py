@@ -34,6 +34,8 @@ def get_review_urls(mode, table_name, states):
                 get_render_dir(table_name, "convergence"),
                 "1 / 2 / span 1 / span 1",
             ),
+            # The groups' corner plot, full width under the two.
+            (get_render_dir(table_name, "corner"), "2 / 1 / span 1 / span 2"),
             # (
             #    get_render_dir(table_name, "starting"),
             #    "1 / 3 / span 1 / span 1"
@@ -61,7 +63,10 @@ def get_review_urls(mode, table_name, states):
                 plot_dirs=plot_dirs,
                 rendered_only=True,
                 states=states,
-                grid={"columns": "1fr 1fr", "rows": "1fr"},
+                grid={
+                    "columns": "1fr 1fr",
+                    "rows": "auto auto" if mode == "sampling" else "1fr",
+                },
                 default_state="prepare" if mode == "prepare" else "pending",
             ),
             kwargs={"update_rendered": urltail.startswith("update_rendered/")},
