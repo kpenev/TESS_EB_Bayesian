@@ -62,8 +62,12 @@ def parse_command_line():
     parser.add_argument(
         "--burn-in",
         type=int,
-        required=True,
-        help="The release burn-in cut: steps before it are not used.",
+        default=20000,
+        help="A coarse cut at the start: steps before it are not used. Each "
+        "large group's own start discard is found after it. The cut is needed "
+        "because finding the groups uses the whole window: walkers passing "
+        "through holes during the initial spread make the holes look like "
+        "small groups that need local chains.",
     )
     parser.add_argument(
         "--thin",
