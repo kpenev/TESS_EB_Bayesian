@@ -30,11 +30,11 @@ def _fit_kmeans(standardized, rng, max_iterations):
 
         rng(numpy.random.Generator):    Seeds the run.
 
-        max_iterations(int):    The iteration limit. Reaching it raises an
-            error: the run was still converging.
+        max_iterations(int):    The iteration limit.
 
     Returns:
-        KMeans:    The fit.
+        KMeans or None:    The fit, or None if the run reached the limit
+        while still converging.
     """
 
     kmeans = KMeans(
@@ -46,20 +46,47 @@ def _fit_kmeans(standardized, rng, max_iterations):
         random_state=int(rng.integers(2**32)),
     ).fit(standardized)
     if kmeans.n_iter_ >= max_iterations:
-        raise RuntimeError(
-            f"2-means did not converge within {max_iterations:d} "
-            "iterations (--group-kmeans-max-iterations)."
-        )
+        return None
     return kmeans
 
 
-def _bisect(positions, selected, rng, config):
+def _measure_trial(points, kmeans, num_bins):
+    """
+    Return a 2-means run's dip, key and smaller half's size, if both exist.
+
+    Args:
+        points(array):    The (standardized) points split, one per row.
+
+        kmeans(KMeans):    The run.
+
+        num_bins(int):    See `_get_dip()`.
+
+    Returns:
+        dict or None:    ``dip`` (see `_get_dip()`), ``key`` (the same for
+        splits that differ only in which half is the second) and
+        ``smaller`` (the number of points in the smaller half); None if a
+        half is empty.
+    """
+
+    sizes = numpy.bincount(kmeans.labels_, minlength=2)
+    if sizes.min() == 0:
+        return None
+    return {
+        "dip": _get_dip(points, kmeans.cluster_centers_, num_bins),
+        "key": (kmeans.labels_ == kmeans.labels_[0]).tobytes(),
+        "smaller": sizes.min(),
+    }
+
+
+def _bisect(positions, selected, group, rng, config):
     """
     Return the ways to split a group of walker positions at a density dip.
 
     Each 2-means run (in coordinates standardized to the group) gives a trial
     split. The distinct ones with a deep enough density dip between their
-    halves are returned.
+    halves are returned. A run that does not converge is dropped (TEC-142
+    comment of 2026-12-03 on the 2-means iteration limit); if none converges,
+    an error is raised.
 
     Args:
         positions(array):    All walker positions, shape (steps, walkers,
@@ -67,6 +94,8 @@ def _bisect(positions, selected, rng, config):
 
         selected(array):    Which positions are in the group to split,
             shape (steps, walkers).
+
+        group(int):    The group's label, for the log.
 
         rng(numpy.random.Generator):    Seeds the 2-means runs.
 
@@ -95,28 +124,42 @@ def _bisect(positions, selected, rng, config):
     points = (points - mean) / scale
     splits = {}
     lowest_dip = numpy.inf
+    converged = 0
     for _ in range(config.group_kmeans_restarts):
         kmeans = _fit_kmeans(points, rng, config.group_kmeans_max_iterations)
-        sizes = numpy.bincount(kmeans.labels_, minlength=2)
-        if sizes.min() == 0:
+        if kmeans is None:
             continue
-        dip = _get_dip(
-            points, kmeans.cluster_centers_, config.group_histogram_bins
-        )
-        lowest_dip = min(lowest_dip, dip)
-        # The same for splits that differ only in which half is the second.
-        key = (kmeans.labels_ == kmeans.labels_[0]).tobytes()
-        if dip >= config.group_max_dip or key in splits:
+        converged += 1
+        trial = _measure_trial(points, kmeans, config.group_histogram_bins)
+        if trial is None:
+            continue
+        lowest_dip = min(lowest_dip, trial["dip"])
+        if trial["dip"] >= config.group_max_dip or trial["key"] in splits:
             continue
         in_second = numpy.zeros(selected.shape, dtype=bool)
         in_second[selected] = kmeans.labels_ == 1
-        splits[key] = {
+        splits[trial["key"]] = {
             "in_second": in_second,
-            "dip": dip,
+            "dip": trial["dip"],
             "crossing_rate": _count_crossings(selected, in_second)
-            / sizes.min(),
+            / trial["smaller"],
             "classifier": {"kmeans": kmeans, "mean": mean, "scale": scale},
         }
+    if converged == 0:
+        raise RuntimeError(
+            f"Group {group}: no 2-means run converged within "
+            f"{config.group_kmeans_max_iterations:d} iterations "
+            "(--group-kmeans-max-iterations)."
+        )
+    if converged < config.group_kmeans_restarts:
+        _logger.warning(
+            "Group %d: %d of %d 2-means runs did not converge within %d "
+            "iterations and were dropped.",
+            group,
+            config.group_kmeans_restarts - converged,
+            config.group_kmeans_restarts,
+            config.group_kmeans_max_iterations,
+        )
     return (
         sorted(splits.values(), key=lambda split: split["crossing_rate"]),
         lowest_dip,
@@ -338,7 +381,7 @@ def _find_coarse_groups(positions, log_prob, config):
         selected = (labels == group) & ~stuck
         if selected.any(axis=0).sum() < config.group_min_split_walkers:
             continue
-        splits, lowest_dip = _bisect(positions, selected, rng, config)
+        splits, lowest_dip = _bisect(positions, selected, group, rng, config)
         if not splits:
             _logger.info(
                 "Group %d is not split: the lowest density dip is %.2f.",

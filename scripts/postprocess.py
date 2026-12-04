@@ -113,9 +113,13 @@ def parse_command_line():
     parser.add_argument(
         "--group-kmeans-max-iterations",
         type=int,
-        default=1000,
-        help="Each 2-means run must converge strictly (no label changes) "
-        "within this many iterations, otherwise post-processing fails.",
+        default=10000,
+        help="A 2-means run that does not converge strictly (no label "
+        "changes) within this many iterations is dropped; post-processing "
+        "fails only if every run of a group does. On a group close to "
+        "isotropic after standardization no direction is clearly best, and "
+        "runs can take over a thousand iterations (a toy with isotropic "
+        "Gaussian modes took 256 to 1348).",
     )
     parser.add_argument(
         "--group-min-large-walkers",
