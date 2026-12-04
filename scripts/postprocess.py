@@ -25,16 +25,23 @@ import numpy
 import pandas
 
 from chain_analysis import get_chain_expressions
+from error_budget import RegionSamples, get_combined_quantile
 from extensions import finish_target, get_pessimistic_weight
 from group_convergence import test_groups
 from local_chain import (
+    get_backend,
     get_group_input,
+    get_local_chain_samples,
     get_local_chain_state,
     resolve_small_groups,
 )
 from main_chain import MainChain
 from paths import postprocess as postprocess_fname, samples as samples_fname
-from postprocess_results import get_error_parts, write_results
+from postprocess_results import (
+    get_error_parts,
+    write_parameters,
+    write_results,
+)
 from regions import build_region_rule
 from sample_params import SampleParams
 from walker_groups import find_groups, is_large
@@ -641,6 +648,137 @@ def get_found_by(region, labels, coarse_labels):
     return "whole" if numpy.unique(coarse_labels).size == 1 else "split"
 
 
+def get_parameter_values(blobs):
+    """
+    Return the values of the parameter table's parameters at each position.
+
+    Args:
+        blobs(array):    The physical parameters at each position, the last
+            axis in the order of `SampleParams`.
+
+    Returns:
+        dict:    The sampling parameters, then the primary and secondary
+        masses after ``mtotal``, as in the old parameter summary (see
+        `chain_analysis.save_parameter_summary()`).
+    """
+
+    values = {}
+    for index, name in enumerate(SampleParams._fields):
+        values[name] = blobs[..., index]
+        if name == "mtotal":
+            mratio = blobs[..., SampleParams._fields.index("mratio")]
+            values["primary_mass"] = values[name] / (1.0 + mratio)
+            values["secondary_mass"] = values[name] * mratio / (1.0 + mratio)
+    return values
+
+
+def get_best_sample(log_prob, blobs):
+    """Return the highest log-probability and the blob of its position."""
+
+    best = numpy.unravel_index(numpy.argmax(log_prob), log_prob.shape)
+    return log_prob[best], blobs[best]
+
+
+def get_local_region(group_input, weight):
+    """
+    Return a small region's local-chain samples for the parameter summary.
+
+    Args:
+        group_input(dict):    The region's local chain (see
+            `local_chain.get_group_input()`).
+
+        weight(float):    The region's weight.
+
+    Returns:
+        (RegionSamples, (float, array)):    The samples (all in the region:
+        the chain is confined), and the chain's best sample (see
+        `get_best_sample()`).
+    """
+
+    in_region, _, discard = get_local_chain_samples(group_input)
+    local_chain = get_backend(group_input, read_only=True)
+    blobs = local_chain.get_blobs()
+    return (
+        RegionSamples(
+            in_region, get_parameter_values(blobs), discard, weight, None
+        ),
+        get_best_sample(local_chain.get_log_prob(), blobs),
+    )
+
+
+def get_parameter_summary(main_chain, grouping, results, config):
+    """
+    Return the best sample and the combined posterior's quantiles.
+
+    The quantiles combine the regions as the error budget does (see
+    `error_budget.get_combined_quantile()`): the samples of each large region
+    after its discard and of each small region's local chain after the
+    discard stored with it, weighted by the region's weight over its number of
+    samples. The best sample has the highest log-probability in the main
+    chain's window or any local chain.
+
+    Args:
+        main_chain(MainChain):    The main chain.
+
+        grouping((array, RegionRule)):    The group of each main-chain
+            position and the rule assigning points to regions.
+
+        results((Target, dict)):    The target after its automatic extensions
+            (weights in its masses) and the convergence of the large groups
+            (their discards).
+
+        config:    The command line configuration (``burn_in``, ``thin`` and
+            ``convergence_quantiles``).
+
+    Returns:
+        dict:    For each parameter (see `get_parameter_values()`), its value
+        in the best sample and its quantile at each of
+        ``config.convergence_quantiles``.
+    """
+
+    labels, rule = grouping
+    target, groups = results
+    blobs = main_chain.backend.get_blobs(
+        discard=config.burn_in, thin=config.thin
+    )
+    regions = {
+        region: RegionSamples(
+            labels == region,
+            get_parameter_values(blobs),
+            groups[region].discard,
+            target.masses[region].weight,
+            None,
+        )
+        for region in rule.large_regions
+    }
+    candidates = [get_best_sample(main_chain.log_prob, blobs)]
+    for region in rule.small_regions:
+        regions[region], best = get_local_region(
+            get_group_input(
+                labels == region,
+                main_chain.positions,
+                main_chain.log_prob,
+                config,
+            ),
+            target.masses[region].weight,
+        )
+        candidates.append(best)
+    best_values = get_parameter_values(
+        max(candidates, key=lambda candidate: candidate[0])[1]
+    )
+    discards = {label: region.discard for label, region in regions.items()}
+    return {
+        name: (
+            float(best_value),
+            [
+                float(get_combined_quantile(regions, name, level, discards))
+                for level in config.convergence_quantiles
+            ],
+        )
+        for name, best_value in best_values.items()
+    }
+
+
 def save_results(main_chain, grouping, rule, results, config):
     """
     Write the results to the post-processing file (TEC-142 stage B).
@@ -817,6 +955,13 @@ def main(config, main_chain=None):
         rule,
         (target, convergence[0], reason),
         config,
+    )
+    write_parameters(
+        config.postprocess_fname_pattern.format(tic_id=config.tic_id),
+        get_parameter_summary(
+            main_chain, (labels, rule), (target, convergence[0]), config
+        ),
+        config.convergence_quantiles,
     )
     return rule, target.masses, target.budget
 

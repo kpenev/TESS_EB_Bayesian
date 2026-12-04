@@ -355,6 +355,41 @@ def write_results(fname, provenance, labels, regions, budget):
                 )
 
 
+def write_parameters(fname, parameters, levels):
+    """
+    Write the parameter table to the post-processing file.
+
+    Args:
+        fname(str):    The post-processing file (after `write_results()`).
+
+        parameters(dict):    For each parameter, its value in the best sample
+            and its quantile of the combined posterior at each level (see
+            `postprocess.get_parameter_summary()`).
+
+        levels([float]):    The quantiles' levels.
+
+    The table ``parameters`` has the columns ``name``, ``best`` and
+    ``quantiles`` (one per level, the levels in its attribute ``levels``).
+    """
+
+    table = numpy.array(
+        [
+            (name.encode(), best, quantiles)
+            for name, (best, quantiles) in parameters.items()
+        ],
+        dtype=[
+            ("name", "S32"),
+            ("best", float),
+            ("quantiles", float, (len(levels),)),
+        ],
+    )
+    with h5py.File(fname, "a") as output:
+        if "parameters" in output:
+            del output["parameters"]
+        output.create_dataset("parameters", data=table)
+        output["parameters"].attrs["levels"] = list(levels)
+
+
 def read_results(fname, chain_steps=None):
     """
     Read a target's post-processing results.
@@ -372,7 +407,9 @@ def read_results(fname, chain_steps=None):
         (quantity, level, value, error, error_upper, error_unlimited,
         converged) per quantile of the combined posterior, and
         ``quantile_parts``, each region's part of it (the columns of
-        ``_quantile_parts_dtype``).
+        ``_quantile_parts_dtype``), and ``parameters``: the ``levels`` and,
+        per parameter, its best value and quantiles (``values``; see
+        `write_parameters()`).
 
     Raises:
         RuntimeError:    If the results are stale.
@@ -406,4 +443,14 @@ def read_results(fname, chain_steps=None):
                 (row["quantity"].decode(), *row.tolist()[1:])
                 for row in output["quantile_parts"][()]
             ],
+            "parameters": {
+                "levels": list(output["parameters"].attrs["levels"]),
+                "values": {
+                    row["name"].decode(): (
+                        float(row["best"]),
+                        row["quantiles"].tolist(),
+                    )
+                    for row in output["parameters"][()]
+                },
+            },
         }
