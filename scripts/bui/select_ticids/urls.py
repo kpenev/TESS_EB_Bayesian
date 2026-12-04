@@ -11,22 +11,10 @@ from .views import (
     apply_and_reprepare,
 )
 from .path_util import get_render_dir
+from .data_model import status_names
 
-# Status values of the TIC tables (0 is unreviewed); see sampling_pipeline.md.
-_states = list(
-    enumerate(
-        [
-            "bad",
-            "prepare",
-            "fix",
-            "sample",
-            "changed_likelihood",
-            "finished",
-            "prepare_failed",
-        ],
-        start=1,
-    )
-)
+# The decisions of the review pages: every status but 0 (shown as pending).
+_states = [(value, name) for value, name in status_names.items() if value]
 
 
 def get_review_urls(mode, table_name, states):

@@ -35,13 +35,13 @@ if one changed since the snapshot, the sync stops without changing anything
 on that machine (if it is this one, the host's changes are already applied)
 and saves no baseline; running it again merges the new status.
 
-Last, the samples files of finished targets are downloaded from the host's
-``results/samples/`` into this machine's, for post-processing. On both
-machines that directory is a link to storage outside the repository; here it
-must exist before a sync. Finished is only declared at review, between
-sampling jobs, so the host no longer writes these files. rsync writes each file under a
-temporary name and renames it when complete, and skips files unchanged since
-an earlier download.
+Last, the samples files of the targets to post-process (status postprocess)
+are downloaded from the host's ``results/samples/`` into this machine's. On
+both machines that directory is a link to storage outside the repository;
+here it must exist before a sync. That status is only set at review, between
+sampling jobs, so the host no longer writes these files. rsync writes each
+file under a temporary name and renames it when complete, and skips files
+unchanged since an earlier download.
 """
 
 from argparse import ArgumentParser
@@ -62,24 +62,17 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import NullPool
 
 from bui.db_interface import Session, db_fname
-from bui.select_ticids.data_model import JobGroup, get_ticid_select_tables
+from bui.select_ticids.data_model import (
+    JobGroup,
+    get_ticid_select_tables,
+    status_names,
+)
 from paths import cache_db, samples
 from push_cache import add_host_arguments, push
 
 _logger = logging.getLogger(__name__)
 
 scripts_dir = path.dirname(path.abspath(__file__))
-# Status values of the review tables (as in bui/select_ticids/urls.py).
-status_names = {
-    0: "unreviewed",
-    1: "bad",
-    2: "prepare",
-    3: "fix",
-    4: "sample",
-    5: "changed_likelihood",
-    6: "finished",
-    7: "prepare_failed",
-}
 # Files in the host's home directory used to exchange data with it.
 remote_snapshot_fname = ".tess_ebs_sync_snapshot.db"
 remote_changes_fname = ".tess_ebs_sync_changes.json"
@@ -116,7 +109,8 @@ def parse_command_line():
     parser.add_argument(
         "--no-download",
         action="store_true",
-        help="Do not download the samples files of finished targets.",
+        help="Do not download the samples files of the targets to "
+        "post-process.",
     )
     parser.add_argument(
         "--exchange-dir",
@@ -535,9 +529,9 @@ def push_data(config):
         print("Answer yes or no.")
 
 
-def download_finished(statuses, config, finished_status=6):
+def download_to_postprocess(statuses, config, status_name="postprocess"):
     """
-    Download the samples files of finished targets from the host.
+    Download the samples files of the targets to post-process from the host.
 
     Args:
         statuses(dict):    The merged statuses, {TIC: status}.
@@ -545,7 +539,8 @@ def download_finished(statuses, config, finished_status=6):
         config:    The command line configuration (host settings and
             ``dry_run``: only list what would be downloaded).
 
-        finished_status(int):    The status of finished targets.
+        status_name(str):    The name of the status of the targets whose
+            samples files to download.
 
     Returns:
         int:    The exit status of rsync.
@@ -559,7 +554,7 @@ def download_finished(statuses, config, finished_status=6):
     if not path.isdir(destination):
         raise RuntimeError(
             f"No samples directory {destination}: link it to the storage for "
-            "finished chains."
+            "sampled chains."
         )
     source = path.join(
         config.remote_repository,
@@ -568,10 +563,10 @@ def download_finished(statuses, config, finished_status=6):
     fnames = [
         path.basename(samples.format(tic_id=tic_id))
         for tic_id, status in sorted(statuses.items())
-        if status == finished_status
+        if status_names.get(status) == status_name
     ]
     with TemporaryDirectory() as temp_dir:
-        list_fname = path.join(temp_dir, "finished.txt")
+        list_fname = path.join(temp_dir, "to_download.txt")
         with open(list_fname, "w", encoding="ascii") as list_file:
             list_file.write("".join(fname + "\n" for fname in fnames))
         # Trailing slashes: both directories may be links. Itemized lines end
@@ -601,7 +596,7 @@ def download_finished(statuses, config, finished_status=6):
         and not path.exists(path.join(destination, fname))
     ]
     print(
-        f"Finished targets: {len(fnames)}, samples files "
+        f"Targets to {status_name}: {len(fnames)}, samples files "
         f"{'to download' if config.dry_run else 'downloaded'}: "
         f"{len(transferred)}, missing on the host: {len(missing)}."
     )
@@ -670,7 +665,9 @@ def sync(config):
                 f"{status_names.get(change['status'])}"
             )
     if config.dry_run:
-        return 0 if config.no_download else download_finished(merged, config)
+        return (
+            0 if config.no_download else download_to_postprocess(merged, config)
+        )
     if to_host:
         apply_on_host(to_host, config)
     apply_status_changes(to_here, config.review_table)
@@ -679,7 +676,7 @@ def sync(config):
         f"{apply_jobs_here(host_state, here_state, config.review_table)}."
     )
     save_baseline(merged, config)
-    return 0 if config.no_download else download_finished(merged, config)
+    return 0 if config.no_download else download_to_postprocess(merged, config)
 
 
 def main(config):

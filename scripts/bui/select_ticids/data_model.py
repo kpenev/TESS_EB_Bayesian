@@ -21,6 +21,24 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from bui.db_interface import db_engine, Session
 from .path_util import parse_render_dir
 
+# The status values of the TIC tables and their names, the only definition
+# (the BUI's pages and the scripts all use this).
+status_names = {
+    0: "unreviewed",
+    1: "bad",
+    2: "prepare",
+    3: "fix",
+    4: "sample",
+    5: "changed_likelihood",
+    # Sampling stopped: waiting for post-processing and its review.
+    6: "postprocess",
+    7: "prepare_failed",
+    # Accepted at the post-processing review: ready for a release file.
+    8: "release",
+    # Set by the release script once the release file exists.
+    9: "finished",
+}
+
 
 class SelectTICIDBase(  # pylint: disable=too-few-public-methods
     DeclarativeBase
