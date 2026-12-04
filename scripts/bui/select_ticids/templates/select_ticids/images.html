@@ -6,7 +6,14 @@
         {% if entry.3 %}
         <table class="param-summary">
             <caption>
+                {% if entry.3.stop_reason %}
+                Combined posterior of all groups:
                 {% if entry.3.converged %}
+                converged
+                {% else %}
+                <span class="not-converged">{{ entry.3.stop_reason }}</span>
+                {% endif %}
+                {% elif entry.3.converged %}
                 Burn-in: {{ entry.3.burnin }} of {{ entry.3.num_steps }} steps
                 {% else %}
                 <span class="not-converged">Not converged</span> (burn-in

@@ -11,12 +11,13 @@ from traceback import print_exc, format_exc
 from time import sleep
 from itertools import count
 
+import json
 from multiprocessing import Pool
 import subprocess
 import matplotlib
+from matplotlib import pyplot
 from sqlalchemy import select, or_, and_
 from configargparse import ArgumentParser, DefaultsFormatter
-import numpy
 from numpy.random import randint, seed
 import h5py
 
@@ -28,10 +29,13 @@ from visualize import main as visualize
 from mcmc_sampling import default_logging_format
 from paths import (
     results_dir,
+    postprocess as postprocess_fname_template,
     samples as samples_fname_template,
     render_dir as default_render_dir,
 )
 from exclude_data import exclude_data
+from postprocess_figure import draw_results, get_parameter_summary
+from postprocess_results import read_results
 
 # False positive
 # pylint: disable=import-error
@@ -209,45 +213,44 @@ def maximized(tic_id, fname=None):
 
 def convergence(tic_id, fname=None):
     """
-    Create a plot to compare steps to burn-in.
+    Draw the post-processing review figure of a target (TEC-150).
 
-    When rendering to a file, the parameter summary (see
-    `chain_analysis.save_parameter_summary()`) is saved next to it, as
-    ``<plot name>_parameters.json``.
+    It is drawn from the target's post-processing file alone (see
+    `postprocess_figure.draw_results()`). When rendering to a file, the
+    parameter summary of the combined posterior (see
+    `postprocess_figure.get_parameter_summary()`) is saved next to it, as
+    ``<plot name>_parameters.json``. An existing plot is kept if drawn after
+    the post-processing file last changed.
+
+    Returns:
+        str:    The figure as base64-encoded PNG.
     """
 
-    return plot_tic(
-        Namespace(
-            tic_id=tic_id,
-            remove_lc_trend="moving_median",
-            plot_convergence=[None, "[[burnin], [stdev]]"],
-            parameter_summary_fname=(
-                None
-                if fname is None
-                else path.splitext(fname)[0] + "_parameters.json"
-            ),
-            diagnostic_quantiles=numpy.array([0.1, 0.5, 0.9]),
-            burnin_tolerance=1e-3,
-            quantile_variance_realizations=100,
-            samples_fname=samples_fname_template.format(tic_id=tic_id),
-            chain_expression=[
-                "$M_1+M_2$=mtotal",
-                "$M_2/M_1$=mratio",
-                "Age=age_gyr",
-                "$[M/H]$=meh",
-                "$P_{orb}$=per",
-                r"$e\cos\omega$=ecc*cos(radians(w))",
-                r"$e\sin\omega$=ecc*sin(radians(w))",
-                "b=primary_impact_param",
-                "$T_0$=eclipse_time",
-            ],
-            chain_name="mcmc",
-            burn_in=0,
-            thin=1,
-            sample_condition=None,
-        ),
-        fname,
-    )
+    results_fname = postprocess_fname_template.format(tic_id=tic_id)
+    if (
+        fname is not None
+        and path.exists(fname)
+        and path.getmtime(fname) > path.getmtime(results_fname)
+    ):
+        with open(fname, "rb") as plot_file:
+            return b64encode(plot_file.read()).decode("utf-8")
+    results = read_results(results_fname)
+    figure = draw_results(results)
+    png_stream = BytesIO()
+    figure.savefig(png_stream, format="png")
+    pyplot.close(figure)
+    if fname is not None:
+        makedirs(path.dirname(fname), exist_ok=True)
+        # The summary first: the plot's time marks both as up to date.
+        with open(
+            path.splitext(fname)[0] + "_parameters.json",
+            "w",
+            encoding="utf-8",
+        ) as summary_file:
+            json.dump(get_parameter_summary(results), summary_file, indent=4)
+        with open(fname, "wb") as plot_file:
+            plot_file.write(png_stream.getvalue())
+    return b64encode(png_stream.getvalue()).decode("utf-8")
 
 
 def ooe_var_removal(tic_id, fname=None):
@@ -368,7 +371,15 @@ def get_tics_to_render(config):
             ).scalars()
         )[config.start :]
 
-    if config.plot_type in ["starting", "best", "maximized", "convergence"]:
+    if config.plot_type == "convergence":
+        # Drawn from the post-processing file alone.
+        tic_id_list = [
+            tic_id
+            for tic_id in tic_id_list
+            if path.exists(postprocess_fname_template.format(tic_id=tic_id))
+        ]
+        print(f"{len(tic_id_list)} TICs with post-processing results")
+    elif config.plot_type in ["starting", "best", "maximized"]:
         sample_fnames = [
             config.samples_fname_template.format(tic_id=tic_id)
             for tic_id in tic_id_list
