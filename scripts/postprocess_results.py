@@ -140,7 +140,12 @@ class RegionDraws:
         )
 
 
-# The columns of a group's convergence table.
+# The columns of a group's convergence table: per quantile of each quantity,
+# its value, error and whether it converged, with the steps of the mixing test
+# behind it (all in chain steps): those discarded at the start of the window,
+# the Raftery-Lewis burn-in estimate after them (infinite if walkers do not
+# move both ways) and the mean steps in the group of the walkers ever in it
+# after the discard. A quantile mixes if burn_in <= min(discard, steps).
 _convergence_dtype = numpy.dtype(
     [
         ("quantity", "S32"),
@@ -148,6 +153,32 @@ _convergence_dtype = numpy.dtype(
         ("value", float),
         ("error", float),
         ("converged", bool),
+        ("discard", numpy.int64),
+        ("burn_in", float),
+        ("steps", float),
+    ]
+)
+
+# The columns of each region's part of each quantile's error budget (see
+# `error_budget.QuantileBudget`): its contribution to sigma_F^2 with the lower
+# bound of its log evidence's error (the verdict), the parts of its
+# contribution with the upper bound (reduced by more draws, by more
+# local-chain steps, only by more main-chain sampling), F_r(x_q), sigma_r,
+# whether the region's indicator mixes, and the chain steps discarded for
+# this quantile beyond the region's discard.
+_quantile_parts_dtype = numpy.dtype(
+    [
+        ("quantity", "S32"),
+        ("level", float),
+        ("region", numpy.int16),
+        ("lower", float),
+        ("draw", float),
+        ("local", float),
+        ("fixed", float),
+        ("share", float),
+        ("sigma", float),
+        ("mixed", bool),
+        ("extra_discard", numpy.int64),
     ]
 )
 
@@ -241,13 +272,14 @@ def write_results(fname, provenance, labels, regions, budget):
             ``draw_batches`` per half of its bridge, and ``discard``, or
             ``local_chain`` with ``local_chain_steps``,
             ``local_chain_verdict`` and ``pessimistic_weight``, NaN unless
-            the chain is unresolved) and, for large regions,
-            ``convergence``: (quantity, level, value, error, converged) per
-            quantile.
+            the chain is unresolved; ``found_by``: how the grouping found
+            it) and, for large regions, ``convergence``: a row per quantile
+            with the columns of ``_convergence_dtype``.
 
         budget([QuantileBudget]):    The error budget of each quantile of the
             combined posterior (see `error_budget.get_budget()`), written as
-            the table ``quantiles``.
+            the table ``quantiles``, with each region's part in the table
+            ``quantile_parts`` (columns of ``_quantile_parts_dtype``).
     """
 
     with h5py.File(fname, "a") as output:
@@ -273,6 +305,25 @@ def write_results(fname, provenance, labels, regions, budget):
                     dtype=_quantiles_dtype,
                 ),
             ),
+            (
+                "quantile_parts",
+                numpy.array(
+                    [
+                        (
+                            row.quantity.encode(),
+                            row.level,
+                            region,
+                            row.lower_variances[region],
+                            *row.variances[region],
+                            *row.chain_errors[region][:3],
+                            row.chain_errors[region][3] * provenance["thin"],
+                        )
+                        for row in budget
+                        for region in sorted(row.variances)
+                    ],
+                    dtype=_quantile_parts_dtype,
+                ),
+            ),
         ):
             if name in output:
                 del output[name]
@@ -296,10 +347,8 @@ def write_results(fname, provenance, labels, regions, budget):
                     "convergence",
                     data=numpy.array(
                         [
-                            (quantity.encode(), level, value, error, converged)
-                            for quantity, level, value, error, converged in (
-                                convergence
-                            )
+                            (quantity.encode(), *rest)
+                            for quantity, *rest in convergence
                         ],
                         dtype=_convergence_dtype,
                     ),
@@ -319,9 +368,11 @@ def read_results(fname, chain_steps=None):
 
     Returns:
         dict:    ``provenance`` (the root's attributes), ``labels``,
-        ``regions`` (as given to `write_results()`) and ``quantiles``
+        ``regions`` (as given to `write_results()`), ``quantiles``
         (quantity, level, value, error, error_upper, error_unlimited,
-        converged) per quantile of the combined posterior.
+        converged) per quantile of the combined posterior, and
+        ``quantile_parts``, each region's part of it (the columns of
+        ``_quantile_parts_dtype``).
 
     Raises:
         RuntimeError:    If the results are stale.
@@ -350,5 +401,9 @@ def read_results(fname, chain_steps=None):
             "quantiles": [
                 (row["quantity"].decode(), *row.tolist()[1:])
                 for row in output["quantiles"][()]
+            ],
+            "quantile_parts": [
+                (row["quantity"].decode(), *row.tolist()[1:])
+                for row in output["quantile_parts"][()]
             ],
         }

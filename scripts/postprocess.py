@@ -612,14 +612,46 @@ def plot_main_chain(main_chain, labels, discarded, config):
     plot_groups(labels, plot_data, ranges, discarded, config)
 
 
-def save_results(main_chain, labels, rule, results, config):
+def get_found_by(region, labels, coarse_labels):
+    """
+    Return how the grouping found a region.
+
+    Args:
+        region(int):    The region.
+
+        labels(array):    The group of each main-chain position.
+
+        coarse_labels(array):    The coarse group of each position (before
+            isolated and stuck walkers got their own groups).
+
+    Returns:
+        str:    ``"whole"`` if the target has a single coarse group and this
+        is its main region, ``"split"`` if it is the main region of a coarse
+        group from a kept split (step 1a), ``"isolated"`` for a set of walkers
+        isolated within its coarse group (step 1b), ``"several"`` if its
+        positions are in more than one coarse group. The main region of a
+        coarse group is the one with most of its positions.
+    """
+
+    coarse = numpy.unique(coarse_labels[labels == region])
+    if coarse.size > 1:
+        return "several"
+    in_coarse = coarse_labels == coarse[0]
+    groups, counts = numpy.unique(labels[in_coarse], return_counts=True)
+    if groups[counts.argmax()] != region:
+        return "isolated"
+    return "whole" if numpy.unique(coarse_labels).size == 1 else "split"
+
+
+def save_results(main_chain, grouping, rule, results, config):
     """
     Write the results to the post-processing file (TEC-142 stage B).
 
     Args:
         main_chain(MainChain):    The main chain.
 
-        labels(array):    The group of each main-chain position.
+        grouping((array, array)):    The group and the coarse group of each
+            main-chain position (see `walker_groups.find_groups()`).
 
         rule(RegionRule):    Assigns points to regions.
 
@@ -632,6 +664,7 @@ def save_results(main_chain, labels, rule, results, config):
         config:    The command line configuration.
     """
 
+    labels = grouping[0]
     target, groups, reason = results
     regions = {}
     for region in rule.large_regions + rule.small_regions:
@@ -643,6 +676,7 @@ def save_results(main_chain, labels, rule, results, config):
             "chain_fraction": mass.chain_fraction,
             "large": region in rule.large_regions,
             "draw_batches": target.get_draw_batches(region),
+            "found_by": get_found_by(region, *grouping),
         }
         if mass.estimate is not None:
             attributes.update(
@@ -660,6 +694,9 @@ def save_results(main_chain, labels, rule, results, config):
                     test.value,
                     test.error,
                     test.mixing.mixed,
+                    test.mixing.discard * config.thin,
+                    test.mixing.fit.get_burn_in() * config.thin,
+                    test.mixing.mean_steps * config.thin,
                 )
                 for test in groups[region].tests
             ]
@@ -777,7 +814,11 @@ def main(config, main_chain=None):
         main_chain, (labels, rule), (*convergence, small_samples), config
     )
     save_results(
-        main_chain, labels, rule, (target, convergence[0], reason), config
+        main_chain,
+        (labels, coarse_labels),
+        rule,
+        (target, convergence[0], reason),
+        config,
     )
     return rule, target.masses, target.budget
 

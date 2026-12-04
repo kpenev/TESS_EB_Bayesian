@@ -74,7 +74,9 @@ QuantileBudget = namedtuple(
         "variances",
         "chain_errors",
         "converged",
+        "lower_variances",
     ],
+    defaults=[None],
 )
 """
 The error budget of one quantile of the combined posterior.
@@ -105,6 +107,10 @@ Attributes:
         see `get_region_error()`.
 
     converged(bool):    Whether ``error`` is within the limit.
+
+    lower_variances(dict):    For each region, its contribution to sigma_F^2
+        with the lower bound of its e_r, whose sum is ``error``^2 (the
+        verdict).
 """
 
 
@@ -240,13 +246,13 @@ def _get_quantile_budget(regions, name, level, max_error, small_regions):
         if region.pessimistic_weight is not None:
             share, _, _, later = chain_errors[label]
             chain_errors[label] = (share, max(share, 1 - share), False, later)
-    lower = 0.0
+    lower_variances = {}
     variances = {}
     for label, region in regions.items():
-        variance, variances[label] = _get_region_variances(
+        lower_variances[label], variances[label] = _get_region_variances(
             region, chain_errors[label][:2], level, label in small_regions
         )
-        lower += variance
+    lower = sum(lower_variances.values())
     totals = numpy.sum(list(variances.values()), axis=0)
     return QuantileBudget(
         name,
@@ -259,6 +265,7 @@ def _get_quantile_budget(regions, name, level, max_error, small_regions):
         variances,
         chain_errors,
         bool(numpy.sqrt(lower) <= max_error),
+        lower_variances,
     )
 
 
