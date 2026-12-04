@@ -35,13 +35,16 @@ if one changed since the snapshot, the sync stops without changing anything
 on that machine (if it is this one, the host's changes are already applied)
 and saves no baseline; running it again merges the new status.
 
-Last, the samples files of the targets to post-process (status postprocess)
-are downloaded from the host's ``results/samples/`` into this machine's. On
-both machines that directory is a link to storage outside the repository;
-here it must exist before a sync. That status is only set at review, between
-sampling jobs, so the host no longer writes these files. rsync writes each
-file under a temporary name and renames it when complete, and skips files
-unchanged since an earlier download.
+Last, the samples files and the post-processing files of the targets to
+post-process (status postprocess) are downloaded from the host's
+``results/samples/`` and ``results/postprocess/`` into this machine's. On
+both machines those directories are links to storage outside the repository;
+here they must exist before a sync. That status is only set at review,
+between sampling jobs, so the host no longer writes the samples files; a
+post-processing file may be copied while a post-processing job writes it,
+and is then removed here (see `check_postprocess_files()`). rsync writes
+each file under a temporary name and renames it when complete, and skips
+files unchanged since an earlier download.
 """
 
 from argparse import ArgumentParser
@@ -57,6 +60,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
+import h5py
 from sqlalchemy import create_engine, select, update
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import NullPool
@@ -67,7 +71,7 @@ from bui.select_ticids.data_model import (
     get_ticid_select_tables,
     status_names,
 )
-from paths import cache_db, samples
+from paths import cache_db, postprocess, samples
 from push_cache import add_host_arguments, push
 
 _logger = logging.getLogger(__name__)
@@ -529,41 +533,43 @@ def push_data(config):
         print("Answer yes or no.")
 
 
-def download_to_postprocess(statuses, config, status_name="postprocess"):
+def download_files(pattern, tic_ids, config, description):
     """
-    Download the samples files of the targets to post-process from the host.
+    Download one kind of file of the given targets from the host.
 
     Args:
-        statuses(dict):    The merged statuses, {TIC: status}.
+        pattern(str):    The file name here, with ``{tic_id}`` substituted
+            (see paths.py); the host's is at the same place relative to its
+            repository.
+
+        tic_ids([int]):    The targets.
 
         config:    The command line configuration (host settings and
             ``dry_run``: only list what would be downloaded).
 
-        status_name(str):    The name of the status of the targets whose
-            samples files to download.
+        description(str):    What the files are, for the messages.
 
     Returns:
-        int:    The exit status of rsync.
+        (int, [str], [str]):    The exit status of rsync, the names of the
+        files transferred, and those missing on the host (and here).
 
     Raises:
-        RuntimeError:    If the samples directory here does not exist (on
-            both machines it is a link to storage outside the repository).
+        RuntimeError:    If the directory here does not exist (on both
+            machines it is a link to storage outside the repository).
     """
 
-    destination = path.dirname(samples)
+    destination = path.dirname(pattern)
     if not path.isdir(destination):
         raise RuntimeError(
-            f"No samples directory {destination}: link it to the storage for "
-            "sampled chains."
+            f"No directory {destination} for the {description}: link it to "
+            "storage outside the repository."
         )
     source = path.join(
         config.remote_repository,
         path.relpath(destination, path.dirname(scripts_dir)),
     )
     fnames = [
-        path.basename(samples.format(tic_id=tic_id))
-        for tic_id, status in sorted(statuses.items())
-        if status_names.get(status) == status_name
+        path.basename(pattern.format(tic_id=tic_id)) for tic_id in tic_ids
     ]
     with TemporaryDirectory() as temp_dir:
         list_fname = path.join(temp_dir, "to_download.txt")
@@ -596,19 +602,83 @@ def download_to_postprocess(statuses, config, status_name="postprocess"):
         and not path.exists(path.join(destination, fname))
     ]
     print(
-        f"Targets to {status_name}: {len(fnames)}, samples files "
+        f"{description.capitalize()} "
         f"{'to download' if config.dry_run else 'downloaded'}: "
         f"{len(transferred)}, missing on the host: {len(missing)}."
     )
     for fname in sorted(transferred):
         print(f"   {'would download' if config.dry_run else 'got'} {fname}")
-    for fname in missing:
-        print(f"   missing on {config.host}: {fname}")
     if result.returncode:
         print(
-            f"Downloading the samples files failed (exit {result.returncode})."
+            f"Downloading the {description} failed (exit {result.returncode})."
         )
-    return result.returncode
+    return result.returncode, sorted(transferred), missing
+
+
+def check_postprocess_files(fnames):
+    """
+    Remove post-processing files copied while they were being written.
+
+    A file is written to during post-processing (local chains, draws), so a
+    copy may be inconsistent; one that cannot be read, or has no results yet
+    (``stop_reason``), is removed and reported, and the next sync copies it
+    again.
+
+    Args:
+        fnames([str]):    The names of the files downloaded (in the
+            directory of paths.postprocess).
+    """
+
+    for fname in fnames:
+        full_fname = path.join(path.dirname(postprocess), fname)
+        try:
+            with h5py.File(full_fname, "r") as results:
+                if "stop_reason" not in results.attrs:
+                    raise KeyError("no results yet")
+        except (OSError, KeyError) as error:
+            os.remove(full_fname)
+            print(
+                f"   removed {fname}: copied while being written, or before "
+                f"its first results ({error}); the next sync copies it again."
+            )
+
+
+def download_to_postprocess(statuses, config, status_name="postprocess"):
+    """
+    Download the samples and post-processing files of the targets to
+    post-process from the host.
+
+    Args:
+        statuses(dict):    The merged statuses, {TIC: status}.
+
+        config:    The command line configuration (host settings and
+            ``dry_run``: only list what would be downloaded).
+
+        status_name(str):    The name of the status of the targets whose
+            files to download.
+
+    Returns:
+        int:    The exit status of the first rsync that failed, else 0.
+    """
+
+    tic_ids = [
+        tic_id
+        for tic_id, status in sorted(statuses.items())
+        if status_names.get(status) == status_name
+    ]
+    print(f"Targets to {status_name}: {len(tic_ids)}.")
+    samples_status, _, missing = download_files(
+        samples, tic_ids, config, "samples files"
+    )
+    for fname in missing:
+        print(f"   missing on {config.host}: {fname}")
+    # Missing post-processing files are those not post-processed yet.
+    results_status, fnames, _ = download_files(
+        postprocess, tic_ids, config, "post-processing files"
+    )
+    if not config.dry_run:
+        check_postprocess_files(fnames)
+    return samples_status or results_status
 
 
 def sync(config):
