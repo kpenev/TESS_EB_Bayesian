@@ -62,7 +62,17 @@ def plot_tic(config, fname):
             makedirs(path.dirname(fname))
     # pylint: enable=possibly-used-before-assignment
 
-    if fname is None or not path.exists(fname):
+    # An existing plot is kept only if drawn after its samples file last
+    # changed: chains of running jobs keep growing between renders.
+    samples_fname = getattr(config, "samples_fname", None)
+    if (
+        fname is None
+        or not path.exists(fname)
+        or (
+            samples_fname is not None
+            and path.getmtime(samples_fname) > path.getmtime(fname)
+        )
+    ):
         # pylint: enable=possibly-used-before-assignment
 
         for retry in count():
@@ -285,7 +295,8 @@ def render_one(tic_id, tablename, plot_func, render_dir, samples_template):
             # pylint: disable=no-member
             with Session.begin() as db_session:
                 # pylint: enable=no-member
-                db_session.add(Rendered(id=tic_id, plot=plot_func.__name__))
+                # set_rendered() already has a row for a plot that existed.
+                db_session.merge(Rendered(id=tic_id, plot=plot_func.__name__))
     # The point is to avoid crashes at all costs
     # pylint: disable=bare-except
     except:
