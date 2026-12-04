@@ -5,7 +5,7 @@ Apply new re-preparation requests, then list the targets to prepare.
 
 Run by prepare_batch.sh on the preparation machine before each batch. The
 machine running the review puts snapshots of its databases in
-``EXCHANGE_DIR/to_prep/`` (sync_jobs_db.py): ``TESS_EBs.db`` (statuses and
+``EXCHANGE_DIR/to_prep/`` (sync_jobs.py): ``TESS_EBs.db`` (statuses and
 re-preparation requests) and ``mcmc_cache.sqlite`` (data exclusions and bad
 SED settings). This script:
 

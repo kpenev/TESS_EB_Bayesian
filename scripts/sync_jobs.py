@@ -34,6 +34,14 @@ transaction. Every status changed must still have the value the merge saw:
 if one changed since the snapshot, the sync stops without changing anything
 on that machine (if it is this one, the host's changes are already applied)
 and saves no baseline; running it again merges the new status.
+
+Last, the samples files of finished targets are downloaded from the host's
+``results/samples/`` into this machine's, for post-processing. On both
+machines that directory is a link to storage outside the repository; here it
+must exist before a sync. Finished is only declared at review, between
+sampling jobs, so the host no longer writes these files. rsync writes each file under a
+temporary name and renames it when complete, and skips files unchanged since
+an earlier download.
 """
 
 from argparse import ArgumentParser
@@ -55,7 +63,7 @@ from sqlalchemy.pool import NullPool
 
 from bui.db_interface import Session, db_fname
 from bui.select_ticids.data_model import JobGroup, get_ticid_select_tables
-from paths import cache_db
+from paths import cache_db, samples
 from push_cache import add_host_arguments, push
 
 _logger = logging.getLogger(__name__)
@@ -102,7 +110,13 @@ def parse_command_line():
         "--dry-run",
         action="store_true",
         help="Show what would change (conflicts resolved as this machine's), "
-        "without asking or changing anything.",
+        "without asking or changing anything; also lists the samples files "
+        "that would be downloaded.",
+    )
+    parser.add_argument(
+        "--no-download",
+        action="store_true",
+        help="Do not download the samples files of finished targets.",
     )
     parser.add_argument(
         "--exchange-dir",
@@ -386,7 +400,7 @@ def apply_on_host(changes, config):
         shlex.join(
             [
                 *shlex.split(config.remote_python),
-                "sync_jobs_db.py",
+                "sync_jobs.py",
                 "--review-table",
                 config.review_table,
                 "--apply-status-changes",
@@ -521,6 +535,87 @@ def push_data(config):
         print("Answer yes or no.")
 
 
+def download_finished(statuses, config, finished_status=6):
+    """
+    Download the samples files of finished targets from the host.
+
+    Args:
+        statuses(dict):    The merged statuses, {TIC: status}.
+
+        config:    The command line configuration (host settings and
+            ``dry_run``: only list what would be downloaded).
+
+        finished_status(int):    The status of finished targets.
+
+    Returns:
+        int:    The exit status of rsync.
+
+    Raises:
+        RuntimeError:    If the samples directory here does not exist (on
+            both machines it is a link to storage outside the repository).
+    """
+
+    destination = path.dirname(samples)
+    if not path.isdir(destination):
+        raise RuntimeError(
+            f"No samples directory {destination}: link it to the storage for "
+            "finished chains."
+        )
+    source = path.join(
+        config.remote_repository,
+        path.relpath(destination, path.dirname(scripts_dir)),
+    )
+    fnames = [
+        path.basename(samples.format(tic_id=tic_id))
+        for tic_id, status in sorted(statuses.items())
+        if status == finished_status
+    ]
+    with TemporaryDirectory() as temp_dir:
+        list_fname = path.join(temp_dir, "finished.txt")
+        with open(list_fname, "w", encoding="ascii") as list_file:
+            list_file.write("".join(fname + "\n" for fname in fnames))
+        # Trailing slashes: both directories may be links. Itemized lines end
+        # with the name of each file transferred.
+        result = subprocess.run(
+            [
+                "rsync",
+                "-a",
+                "--itemize-changes",
+                "--ignore-missing-args",
+                *(["--dry-run"] if config.dry_run else []),
+                f"--files-from={list_fname}",
+                f"{config.host}:{source}/",
+                destination + "/",
+            ],
+            check=False,
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+    transferred = {
+        line.split()[-1] for line in result.stdout.splitlines()
+    } & set(fnames)
+    missing = [
+        fname
+        for fname in fnames
+        if fname not in transferred
+        and not path.exists(path.join(destination, fname))
+    ]
+    print(
+        f"Finished targets: {len(fnames)}, samples files "
+        f"{'to download' if config.dry_run else 'downloaded'}: "
+        f"{len(transferred)}, missing on the host: {len(missing)}."
+    )
+    for fname in sorted(transferred):
+        print(f"   {'would download' if config.dry_run else 'got'} {fname}")
+    for fname in missing:
+        print(f"   missing on {config.host}: {fname}")
+    if result.returncode:
+        print(
+            f"Downloading the samples files failed (exit {result.returncode})."
+        )
+    return result.returncode
+
+
 def sync(config):
     """
     Export snapshots for the preparation machine, push the targets' data to
@@ -575,7 +670,7 @@ def sync(config):
                 f"{status_names.get(change['status'])}"
             )
     if config.dry_run:
-        return 0
+        return 0 if config.no_download else download_finished(merged, config)
     if to_host:
         apply_on_host(to_host, config)
     apply_status_changes(to_here, config.review_table)
@@ -584,7 +679,7 @@ def sync(config):
         f"{apply_jobs_here(host_state, here_state, config.review_table)}."
     )
     save_baseline(merged, config)
-    return 0
+    return 0 if config.no_download else download_finished(merged, config)
 
 
 def main(config):
