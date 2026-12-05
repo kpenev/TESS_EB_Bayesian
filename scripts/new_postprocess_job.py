@@ -23,7 +23,12 @@ import h5py
 from sqlalchemy import select
 
 from bui.db_interface import Session
-from bui.select_ticids.data_model import get_ticid_select_tables, status_names
+from bui.select_ticids.data_model import (
+    PostprocessRegionDecision,
+    PostprocessSettings,
+    get_ticid_select_tables,
+    status_names,
+)
 from command_line_util import (
     add_slurm_config,
     create_parser,
@@ -32,6 +37,7 @@ from command_line_util import (
 )
 from new_prepare_job import fill_template, read_tic_ids, write_file
 from paths import launcher_fname, postprocess, samples, slurm_fname
+from postprocess import parse_command_line as parse_postprocess_args
 
 
 def parse_command_line():
@@ -85,33 +91,106 @@ def get_chain_steps(fname):
         return int(samples_file["mcmc"].attrs["iteration"])
 
 
-def is_up_to_date(tic_id):
+def get_settings(tic_id, chain_steps, db_session, defaults):
     """
-    Return whether a target's post-processing is up to date.
+    Return the post-processing settings the review set for a target.
 
-    It is if the post-processing file was written for the chain's current
-    length.
+    Args:
+        tic_id(int):    The target.
 
-    Raises:
-        FileNotFoundError:    If the target has no samples file.
+        chain_steps(int):    The chain's current length: only the region
+            decisions about its post-processing apply.
+
+        db_session:    An open session of the BUI database.
+
+        defaults:    postprocess.py's default configuration.
+
+    Returns:
+        dict:    postprocess.py's settings by option name (as in its
+        configuration and its file's provenance), the review's where set, its
+        defaults otherwise.
     """
 
-    samples_fname = samples.format(tic_id=tic_id)
-    if not path.exists(samples_fname):
-        raise FileNotFoundError(
-            f"TIC {tic_id} has status postprocess but no samples file "
-            f"{samples_fname}."
-        )
+    row = db_session.get(PostprocessSettings, tic_id)
+
+    def choose(value, option):
+        """Return the review's value if set, else the default's."""
+
+        return getattr(defaults, option) if value is None else value
+
+    return {
+        "extension_max_draws": choose(
+            row and row.max_draws, "extension_max_draws"
+        ),
+        "extension_max_local_steps": choose(
+            row and row.max_local_steps, "extension_max_local_steps"
+        ),
+        "convergence_max_error": choose(
+            row and row.accepted_error, "convergence_max_error"
+        ),
+        "declared_converged_regions": sorted(
+            db_session.scalars(
+                select(PostprocessRegionDecision.region).where(
+                    PostprocessRegionDecision.tic_id == tic_id,
+                    PostprocessRegionDecision.action == "declare_converged",
+                    PostprocessRegionDecision.chain_steps == chain_steps,
+                )
+            ).all()
+        ),
+    }
+
+
+def is_due(tic_id, chain_steps, settings, defaults):
+    """
+    Return whether a target needs post-processing.
+
+    It does if it has no post-processing file, the file is for a shorter
+    chain, or the settings recorded in it differ from ``settings`` (files
+    from before the settings were recorded ran with ``defaults``).
+    """
+
     postprocess_fname = postprocess.format(tic_id=tic_id)
     if not path.exists(postprocess_fname):
-        return False
+        return True
     with h5py.File(postprocess_fname, "r") as results:
-        done_steps = results.attrs.get("chain_steps")
-    return done_steps == get_chain_steps(samples_fname)
+        provenance = dict(results.attrs)
+    if provenance.get("chain_steps") != chain_steps:
+        return True
+    for name, value in settings.items():
+        recorded = provenance.get(name, getattr(defaults, name))
+        if name == "declared_converged_regions":
+            recorded = sorted(int(region) for region in recorded)
+        if recorded != value:
+            return True
+    return False
+
+
+def get_options(settings, defaults):
+    """Return the postprocess.py options for the settings off default."""
+
+    options = []
+    for name, value in settings.items():
+        if value != getattr(defaults, name):
+            options.append(f"--{name.replace('_', '-')}")
+            options.extend(
+                str(entry)
+                for entry in (value if isinstance(value, list) else [value])
+            )
+    return " ".join(options)
 
 
 def get_targets(config, status_name="postprocess"):
-    """Return the targets to post-process, in the order to process them."""
+    """
+    Return the targets to post-process, in the order to process them.
+
+    Returns:
+        [(int, str)]:    Each target's TIC and its postprocess.py options
+        from the review's settings.
+
+    Raises:
+        FileNotFoundError:    If a target waiting for post-processing has no
+            samples file.
+    """
 
     # This is actually a class
     # pylint: disable=invalid-name
@@ -122,22 +201,35 @@ def get_targets(config, status_name="postprocess"):
     status = next(
         value for value, name in status_names.items() if name == status_name
     )
+    defaults = parse_postprocess_args(["0"])
+    pending = {}
     with Session.begin() as db_session:  # pylint: disable=no-member
-        waiting = db_session.scalars(
+        for tic_id in db_session.scalars(
             select(SelectTable.id).where(SelectTable.status == status)
-        ).all()
-    pending = {tic_id for tic_id in waiting if not is_up_to_date(tic_id)}
+        ).all():
+            samples_fname = samples.format(tic_id=tic_id)
+            if not path.exists(samples_fname):
+                raise FileNotFoundError(
+                    f"TIC {tic_id} has status {status_name} but no samples "
+                    f"file {samples_fname}."
+                )
+            chain_steps = get_chain_steps(samples_fname)
+            settings = get_settings(tic_id, chain_steps, db_session, defaults)
+            if is_due(tic_id, chain_steps, settings, defaults):
+                pending[tic_id] = get_options(settings, defaults)
     first = [] if config.order is None else read_tic_ids(config.order)
-    return [tic_id for tic_id in first if tic_id in pending] + sorted(
-        pending.difference(first)
-    )
+    return [
+        (tic_id, pending[tic_id])
+        for tic_id in first + sorted(set(pending).difference(first))
+        if tic_id in pending
+    ]
 
 
 def main(config):
     """Create the launcher commands file and the SLURM file."""
 
-    tic_ids = get_targets(config)
-    if not tic_ids:
+    targets = get_targets(config)
+    if not targets:
         print("No targets to post-process.")
         return
     job_name = f"postprocess-{config.job_name}"
@@ -151,9 +243,13 @@ def main(config):
                 config.launcher_commands_fname.format(
                     hpc=config.hpc, job_name="template"
                 ),
-                {"ticid": tic_id, "num_parallel": config.num_parallel},
+                {
+                    "ticid": tic_id,
+                    "num_parallel": config.num_parallel,
+                    "extra_args": options,
+                },
             )
-            for tic_id in tic_ids
+            for tic_id, options in targets
         ),
     )
     job_fname = slurm_fname.format(
@@ -175,7 +271,7 @@ def main(config):
         ),
     )
     print(
-        f"{len(tic_ids)} targets to post-process in {commands_fname}.\n"
+        f"{len(targets)} targets to post-process in {commands_fname}.\n"
         f"Submit with: sbatch {job_fname}"
     )
 

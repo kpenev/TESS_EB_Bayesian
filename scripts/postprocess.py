@@ -19,6 +19,7 @@ import logging
 from configargparse import ArgumentParser, DefaultsFormatter
 from corner import corner
 import git.repo
+import h5py
 from matplotlib import pyplot
 from matplotlib.lines import Line2D
 import numpy
@@ -320,6 +321,16 @@ def parse_command_line(args=None):
         default=20000,
         help="Automatic extensions run a local chain to at most this many "
         "steps; a target needing more is sent to review.",
+    )
+    parser.add_argument(
+        "--declared-converged-regions",
+        type=int,
+        nargs="*",
+        default=[],
+        help="Small regions (numbered as post-processing numbers them for the "
+        "chain's current length) whose local chains the review declared "
+        "converged (postprocess_prsa_regions): they are marked so in the "
+        "post-processing file before the local chains run.",
     )
     parser.add_argument(
         "--postprocess-fname-pattern",
@@ -660,6 +671,54 @@ def get_found_by(region, labels, coarse_labels):
     return "whole" if numpy.unique(coarse_labels).size == 1 else "split"
 
 
+def declare_converged(main_chain, labels, small_regions, config):
+    """
+    Mark the local chains the review declared converged.
+
+    Each region of ``config.declared_converged_regions`` must be a small
+    region whose local chain is already in the post-processing file; its
+    verdict becomes "declared converged", which the local chains and the
+    error budget honour (see `local_chain.resolve_small_groups()`).
+
+    Args:
+        main_chain(MainChain):    The main chain.
+
+        labels(array):    The group of each main-chain position.
+
+        small_regions([int]):    The small regions of this run.
+
+        config:    The command line configuration.
+
+    Raises:
+        ValueError:    If a declared region is not a small region or has no
+            local chain yet.
+    """
+
+    for region in config.declared_converged_regions:
+        if region not in small_regions:
+            raise ValueError(
+                f"TIC {config.tic_id}: region {region}, declared converged, "
+                f"is not a small region of this run ({small_regions})."
+            )
+        group_input = get_group_input(
+            labels == region, main_chain.positions, main_chain.log_prob, config
+        )
+        with h5py.File(group_input["fname"], "a") as results:
+            if group_input["chain_name"] not in results:
+                raise ValueError(
+                    f"TIC {config.tic_id}: region {region}, declared "
+                    "converged, has no local chain."
+                )
+            results[group_input["chain_name"]].attrs[
+                "verdict"
+            ] = "declared converged"
+        _logger.info(
+            "TIC %d: the local chain of region %d is declared converged.",
+            config.tic_id,
+            region,
+        )
+
+
 def save_results(main_chain, grouping, rule, results, config):
     """
     Write the results to the post-processing file (TEC-142 stage B).
@@ -754,6 +813,14 @@ def save_results(main_chain, grouping, rule, results, config):
             ),
             "converged": all(row.converged for row in target.budget),
             "stop_reason": reason,
+            # The review's settings this run used (postprocess_prsa and
+            # postprocess_prsa_regions): a rerun is due when they change.
+            "extension_max_draws": config.extension_max_draws,
+            "extension_max_local_steps": config.extension_max_local_steps,
+            "convergence_max_error": config.convergence_max_error,
+            "declared_converged_regions": numpy.array(
+                sorted(config.declared_converged_regions), dtype=int
+            ),
         },
         labels,
         regions,
@@ -825,6 +892,7 @@ def main(config, main_chain=None):
         },
         config,
     )
+    declare_converged(main_chain, labels, rule.small_regions, config)
     small_samples = resolve_small_groups(main_chain, labels, rule, config)[1]
     convergence = test_groups(main_chain, labels, rule.large_regions, config)
     target, reason = finish_target(
