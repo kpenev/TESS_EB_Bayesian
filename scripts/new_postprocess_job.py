@@ -27,7 +27,7 @@ from bui.select_ticids.data_model import (
     PostprocessRegionDecision,
     PostprocessSettings,
     get_ticid_select_tables,
-    status_names,
+    status_values,
 )
 from command_line_util import (
     add_slurm_config,
@@ -179,9 +179,16 @@ def get_options(settings, defaults):
     return " ".join(options)
 
 
-def get_targets(config, status_name="postprocess"):
+def get_targets(config, target_status="postprocess"):
     """
     Return the targets to post-process, in the order to process them.
+
+    Args:
+        config:    The command line configuration (``review_table`` and
+            ``order``).
+
+        target_status(str):    The name of the status of the targets to
+            post-process.
 
     Returns:
         [(int, str)]:    Each target's TIC and its postprocess.py options
@@ -198,19 +205,18 @@ def get_targets(config, status_name="postprocess"):
         config.review_table, must_exist=True
     )
     # pylint: enable=invalid-name
-    status = next(
-        value for value, name in status_names.items() if name == status_name
-    )
     defaults = parse_postprocess_args(["0"])
     pending = {}
     with Session.begin() as db_session:  # pylint: disable=no-member
         for tic_id in db_session.scalars(
-            select(SelectTable.id).where(SelectTable.status == status)
+            select(SelectTable.id).where(
+                SelectTable.status == status_values[target_status]
+            )
         ).all():
             samples_fname = samples.format(tic_id=tic_id)
             if not path.exists(samples_fname):
                 raise FileNotFoundError(
-                    f"TIC {tic_id} has status {status_name} but no samples "
+                    f"TIC {tic_id} has status {target_status} but no samples "
                     f"file {samples_fname}."
                 )
             chain_steps = get_chain_steps(samples_fname)

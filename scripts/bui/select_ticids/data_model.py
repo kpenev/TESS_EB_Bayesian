@@ -38,6 +38,8 @@ status_names = {
     # Set by the release script once the release file exists.
     9: "finished",
 }
+# The same, by name: the value of each status.
+status_values = {name: value for value, name in status_names.items()}
 
 
 class SelectTICIDBase(  # pylint: disable=too-few-public-methods

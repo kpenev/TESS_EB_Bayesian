@@ -17,7 +17,7 @@ from tempfile import TemporaryDirectory
 import h5py
 
 from bui.db_interface import Session
-from bui.select_ticids.data_model import PostprocessSettings, status_names
+from bui.select_ticids.data_model import PostprocessSettings, status_values
 from bui.select_ticids.path_util import get_render_dir
 from paths import postprocess, results_dir, samples
 
@@ -180,7 +180,7 @@ def record_verdicts(tic_ids, dry_run):
     )
 
 
-def download_to_postprocess(statuses, config, status_name="postprocess"):
+def download_to_postprocess(statuses, config, target_status="postprocess"):
     """
     Download the samples and post-processing files of the targets to
     post-process from the host.
@@ -191,7 +191,7 @@ def download_to_postprocess(statuses, config, status_name="postprocess"):
         config:    The command line configuration (host settings and
             ``dry_run``: only list what would be downloaded).
 
-        status_name(str):    The name of the status of the targets whose
+        target_status(str):    The name of the status of the targets whose
             files to download.
 
     Returns:
@@ -201,9 +201,9 @@ def download_to_postprocess(statuses, config, status_name="postprocess"):
     tic_ids = [
         tic_id
         for tic_id, status in sorted(statuses.items())
-        if status_names.get(status) == status_name
+        if status == status_values[target_status]
     ]
-    print(f"Targets to {status_name}: {len(tic_ids)}.")
+    print(f"Targets to {target_status}: {len(tic_ids)}.")
     samples_status, _, missing = download_files(
         samples, tic_ids, config, "samples files"
     )
@@ -249,7 +249,7 @@ def get_stale_renders(tic_ids, review_table):
 def launch_render(
     statuses,
     config,
-    status_name="postprocess",
+    target_status="postprocess",
     num_parallel=(("best", 4), ("convergence", 8), ("corner", 4)),
 ):
     """
@@ -267,16 +267,15 @@ def launch_render(
         config:    The command line configuration (``review_table``,
             ``dry_run``, ``no_render``).
 
-        status_name(str):    The status of the targets to render.
+        target_status(str):    The name of the status of the targets to
+            render.
 
         num_parallel(tuple):    The plot types in rendering order, each with
             its number of processes (the corner plots read the chains, so
             fewer at a time).
     """
 
-    status = next(
-        value for value, name in status_names.items() if name == status_name
-    )
+    status = status_values[target_status]
     stale = get_stale_renders(
         [tic_id for tic_id, value in statuses.items() if value == status],
         config.review_table,
