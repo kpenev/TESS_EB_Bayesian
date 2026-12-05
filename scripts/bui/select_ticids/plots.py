@@ -40,7 +40,11 @@ from postprocess import (
     parse_command_line as parse_postprocess_args,
     plot_main_chain,
 )
-from postprocess_figure import draw_results, get_parameter_summary
+from postprocess_figure import (
+    draw_results,
+    get_corner_expressions,
+    get_parameter_summary,
+)
 from postprocess_results import read_results
 
 # False positive
@@ -256,6 +260,11 @@ def corner(tic_id, fname):
                 samples_fname_template,
                 "--corner-plot-fname",
                 fname,
+            ]
+            # The quantities of the convergence figure only.
+            + [
+                f"--chain-expression={expression}"
+                for expression in get_corner_expressions()
             ]
         )
         main_chain = MainChain(config)

@@ -27,6 +27,30 @@ quantity_labels = {
     "esinw": r"$e\sin\omega$",
     "log_prob": r"$\ln p$",
 }
+# The quantities of the error budget other than the log-probability, as
+# expressions of the sampling parameters (for the corner plot of the groups).
+quantity_expressions = {
+    "mtotal": "mtotal",
+    "mratio": "mratio",
+    "age_gyr": "age_gyr",
+    "meh": "meh",
+    "per": "per",
+    "primary_impact_param": "primary_impact_param",
+    "eclipse_time": "eclipse_time",
+    "ecosw": "ecc*cos(radians(w))",
+    "esinw": "ecc*sin(radians(w))",
+}
+
+
+def get_corner_expressions():
+    """Return the corner plot's quantities as ``<label>=<expression>``."""
+
+    return [
+        f"{quantity_labels[quantity]}={expression}"
+        for quantity, expression in quantity_expressions.items()
+    ]
+
+
 # The colors of the quantile levels, as in the old convergence figure.
 level_colors = {0.1: "tab:orange", 0.5: "tab:brown", 0.9: "tab:cyan"}
 # The colors of the groups: none of the level colors, nor red (limits).
