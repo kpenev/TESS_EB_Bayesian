@@ -1,8 +1,10 @@
 {% for entry in images %}
     <div class="img-area {{ entry.4 }}" style="grid-area: {{ entry.2 }}">
+        {% if not entry.3.errors %}
         {% for encoded in entry.1 %}
         <img src="data:image/png;base64,{{ encoded }}" style="display: block">
         {% endfor %}
+        {% endif %}
         {% if entry.3 %}
         <table class="param-summary">
             <caption>
@@ -40,6 +42,15 @@
             {% endfor %}
         </table>
         {% if entry.3.errors %}
+        {% comment %}
+        Post-processing: the figure under the parameter table, then the error
+        table with the settings form beside it, so the figure can be on the
+        same screen as the form.
+        {% endcomment %}
+        {% for encoded in entry.1 %}
+        <img src="data:image/png;base64,{{ encoded }}" style="display: block">
+        {% endfor %}
+        <div class="errors-and-settings">
         <table class="param-summary">
             <caption>
                 Error of the combined CDF at each quantile, by what extending
@@ -67,6 +78,39 @@
             {% endfor %}
             {% endfor %}
         </table>
+        {% if postprocess_form %}
+        <form class="postprocess-settings" method="post" action="{% url 'update_postprocess_settings' ticid=displayed_ticid review_table=review_table mode=mode %}">
+            {% csrf_token %}
+            <input type="hidden" name="chain_steps" value="{{ postprocess_form.chain_steps }}">
+            <input type="hidden" name="sort_state" value="{{ sort_state }}">
+            <div class="settings-title">Post-processing settings</div>
+            {% for field in postprocess_form.fields %}
+            <label for="pp_{{ field.name }}">{{ field.label }}</label>
+            <input id="pp_{{ field.name }}" type="text" name="{{ field.name }}" value="{{ field.value }}" placeholder="{{ field.default }}">
+            {% endfor %}
+            <label for="pp_note">note</label>
+            <input id="pp_note" type="text" name="note" value="{{ postprocess_form.note }}">
+            {% if postprocess_form.local_chains %}
+            <div class="settings-title">Declare converged</div>
+            {% for chain in postprocess_form.local_chains %}
+            <label title="{% if chain.past_burn_in %}Its log-probability converged after the discard{% else %}Not past burn-in: raise the local-chain cap{% endif %}">
+                <input type="checkbox" name="declare_{{ chain.region }}"{% if chain.declared %} checked{% endif %}{% if not chain.past_burn_in %} disabled{% endif %}>
+                region {{ chain.region }}: {{ chain.steps }} steps,
+                discard {{ chain.discard }}, {{ chain.verdict }}{% if not chain.past_burn_in %}, not past burn-in{% endif %}
+            </label>
+            {% endfor %}
+            {% endif %}
+            <button type="submit">Save</button>
+            <div class="{% if postprocess_form.rerun_due %}rerun-due{% else %}rerun-not-due{% endif %}">
+                {% if postprocess_form.rerun_due %}
+                rerun due: the settings or the chain differ from the last run
+                {% else %}
+                the settings match the last run
+                {% endif %}
+            </div>
+        </form>
+        {% endif %}
+        </div>
         {% endif %}
         {% endif %}
     </div>

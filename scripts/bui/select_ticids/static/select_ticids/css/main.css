@@ -151,6 +151,46 @@ body {
     font-weight: bold;
 }
 
+/* The error table with the post-processing settings form beside it. */
+.errors-and-settings {
+    display: flex;
+    flex-direction: row;
+    align-items: flex-start;
+}
+
+/* A thin form: each label above its field. */
+.postprocess-settings {
+    display: flex;
+    flex-direction: column;
+    width: 16em;
+    margin: 0.5em;
+    font-family: monospace;
+}
+
+.postprocess-settings input[type="text"] {
+    width: 10em;
+    margin-bottom: 0.4em;
+}
+
+.postprocess-settings .settings-title {
+    font-weight: bold;
+    margin: 0.3em 0;
+}
+
+.postprocess-settings button {
+    width: 6em;
+    margin: 0.4em 0;
+}
+
+.postprocess-settings .rerun-due {
+    color: red;
+    font-weight: bold;
+}
+
+.postprocess-settings .rerun-not-due {
+    color: green;
+}
+
 .param-summary tr:hover {
     background-color: #e0e0ff;
 }

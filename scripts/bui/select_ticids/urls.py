@@ -9,6 +9,7 @@ from .views import (
     update_bad_sed_threshold,
     apply_likelihood_changes,
     apply_and_reprepare,
+    update_postprocess_settings,
 )
 from .path_util import get_render_dir
 from .data_model import status_names
@@ -146,6 +147,12 @@ urlpatterns = sum(
             "<slug:mode>",
             apply_and_reprepare,
             name="apply_and_reprepare",
+        ),
+        path(
+            "update_postprocess_settings/<int:ticid>/<slug:review_table>/"
+            "<slug:mode>",
+            update_postprocess_settings,
+            name="update_postprocess_settings",
         ),
     ],
 )

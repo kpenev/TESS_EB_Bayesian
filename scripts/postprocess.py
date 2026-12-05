@@ -676,9 +676,11 @@ def declare_converged(main_chain, labels, small_regions, config):
     Mark the local chains the review declared converged.
 
     Each region of ``config.declared_converged_regions`` must be a small
-    region whose local chain is already in the post-processing file; its
-    verdict becomes "declared converged", which the local chains and the
-    error budget honour (see `local_chain.resolve_small_groups()`).
+    region whose local chain is already in the post-processing file and past
+    its burn-in: its log-probability quantiles converged after its stored
+    discard (TEC-150 comment of 2026-12-05). Its verdict becomes "declared
+    converged", which the local chains and the error budget honour (see
+    `local_chain.resolve_small_groups()`).
 
     Args:
         main_chain(MainChain):    The main chain.
@@ -690,8 +692,8 @@ def declare_converged(main_chain, labels, small_regions, config):
         config:    The command line configuration.
 
     Raises:
-        ValueError:    If a declared region is not a small region or has no
-            local chain yet.
+        ValueError:    If a declared region is not a small region, has no
+            local chain yet, or its local chain is not past its burn-in.
     """
 
     for region in config.declared_converged_regions:
@@ -709,9 +711,14 @@ def declare_converged(main_chain, labels, small_regions, config):
                     f"TIC {config.tic_id}: region {region}, declared "
                     "converged, has no local chain."
                 )
-            results[group_input["chain_name"]].attrs[
-                "verdict"
-            ] = "declared converged"
+            chain_attrs = results[group_input["chain_name"]].attrs
+            if not chain_attrs.get("log_prob_converged", False):
+                raise ValueError(
+                    f"TIC {config.tic_id}: region {region}, declared "
+                    "converged, has a local chain not past its burn-in (its "
+                    "log-probability quantiles did not converge)."
+                )
+            chain_attrs["verdict"] = "declared converged"
         _logger.info(
             "TIC %d: the local chain of region %d is declared converged.",
             config.tic_id,

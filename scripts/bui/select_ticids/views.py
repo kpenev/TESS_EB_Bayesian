@@ -26,8 +26,20 @@ from download_lcs import get_available_sectors
 from exclude_data import exclude_data
 from cache_interface import CacheSession, CachedBLS, CachedSED
 from sample_params import param_units, param_descriptions
+from new_postprocess_job import (
+    get_chain_steps,
+    get_settings,
+    is_due,
+    parse_postprocess_args,
+)
+from paths import samples as samples_fname
 
-from .data_model import get_ticid_select_tables, PrepareRequest
+from .data_model import (
+    get_ticid_select_tables,
+    PostprocessRegionDecision,
+    PostprocessSettings,
+    PrepareRequest,
+)
 from .path_util import get_render_dir
 from . import plots
 
@@ -112,6 +124,73 @@ def _load_parameter_summary(plot_dir, ticid):
             )
         )
     return summary
+
+
+def _get_postprocess_form(ticid, summary):
+    """
+    Return what the post-processing settings form shows for a target.
+
+    Args:
+        ticid(int):    The target.
+
+        summary(dict or None):    Its convergence panel's summary (see
+            `postprocess_figure.get_parameter_summary()`).
+
+    Returns:
+        dict or None:    The settings fields (current value, default), the
+        note, the local chains (with whether each is declared converged for
+        the post-processed chain), the post-processed chain length, and
+        whether post-processing is due again (as new_postprocess_job.py
+        decides); None without a post-processing summary.
+    """
+
+    if summary is None or "chain_steps" not in summary:
+        return None
+    defaults = parse_postprocess_args(["0"])
+    with Session() as session:  # pylint: disable=not-callable
+        row = session.get(PostprocessSettings, ticid)
+        declared = set(
+            session.scalars(
+                select(PostprocessRegionDecision.region).where(
+                    PostprocessRegionDecision.tic_id == ticid,
+                    PostprocessRegionDecision.action == "declare_converged",
+                    PostprocessRegionDecision.chain_steps
+                    == summary["chain_steps"],
+                )
+            ).all()
+        )
+        chain_steps = get_chain_steps(samples_fname.format(tic_id=ticid))
+        settings = get_settings(ticid, chain_steps, session, defaults)
+    return {
+        "fields": [
+            {
+                "name": name,
+                "label": label,
+                "value": (
+                    ""
+                    if getattr(row, name, None) is None
+                    else (getattr(row, name))
+                ),
+                "default": getattr(defaults, option),
+            }
+            for name, label, option in (
+                ("max_draws", "max draws per half", "extension_max_draws"),
+                (
+                    "max_local_steps",
+                    "max local-chain steps",
+                    "extension_max_local_steps",
+                ),
+                ("accepted_error", "accepted error", "convergence_max_error"),
+            )
+        ],
+        "note": (row.note or "") if row is not None else "",
+        "local_chains": [
+            dict(chain, declared=chain["region"] in declared)
+            for chain in summary["local_chains"]
+        ],
+        "chain_steps": summary["chain_steps"],
+        "rerun_due": is_due(ticid, chain_steps, settings, defaults),
+    }
 
 
 class TICIdSelectorView(View):
@@ -434,6 +513,16 @@ class TICIdSelectorView(View):
                         image_class[0] if image_class else "",
                     )
                 )
+        # The post-processing settings form, next to the error table of the
+        # panel with a post-processing summary.
+        context["postprocess_form"] = next(
+            (
+                _get_postprocess_form(displayed_ticid, entry[3])
+                for entry in context["images"]
+                if entry[3] is not None and "chain_steps" in entry[3]
+            ),
+            None,
+        )
 
         return context
 
@@ -699,6 +788,65 @@ def apply_likelihood_changes(request, ticid, review_table, mode):
         f"{review_table}_{mode}_decision",
         sort_state="pending",
         decision="changed_likelihood",
+        displayed_ticid=ticid,
+    )
+
+
+def update_postprocess_settings(request, ticid, review_table, mode):
+    """
+    Save a target's post-processing settings and local-chain declarations.
+
+    The settings go to its postprocess_prsa row (an empty field resets one to
+    its default). The local chains checked as declared converged replace the
+    target's declare_converged decisions for the post-processed chain length
+    (the form's ``chain_steps``); only chains past their burn-in can be
+    checked (postprocess.py refuses the others too). The target keeps its
+    status: settings that differ from those its post-processing ran with make
+    it due again (see new_postprocess_job.py), and the next sync sends them to
+    the sampling host.
+    """
+
+    def get_number(name, convert):
+        """Return a submitted number, or None if the field is empty."""
+
+        text = request.POST.get(name, "").strip()
+        return convert(text) if text else None
+
+    chain_steps = int(request.POST["chain_steps"])
+    declared = sorted(
+        int(name[len("declare_") :])
+        for name in request.POST
+        if name.startswith("declare_")
+    )
+    with Session.begin() as session:  # pylint: disable=no-member
+        row = session.get(PostprocessSettings, ticid)
+        if row is None:
+            row = PostprocessSettings(id=ticid)
+            session.add(row)
+        row.max_draws = get_number("max_draws", int)
+        row.max_local_steps = get_number("max_local_steps", int)
+        row.accepted_error = get_number("accepted_error", float)
+        row.note = request.POST.get("note", "").strip() or None
+        session.flush()
+        session.execute(
+            delete(PostprocessRegionDecision).where(
+                PostprocessRegionDecision.tic_id == ticid,
+                PostprocessRegionDecision.action == "declare_converged",
+                PostprocessRegionDecision.chain_steps == chain_steps,
+            )
+        )
+        for region in declared:
+            session.add(
+                PostprocessRegionDecision(
+                    tic_id=ticid,
+                    action="declare_converged",
+                    region=region,
+                    chain_steps=chain_steps,
+                )
+            )
+    return redirect(
+        f"{review_table}_{mode}_jump",
+        sort_state=request.POST.get("sort_state", "pending"),
         displayed_ticid=ticid,
     )
 

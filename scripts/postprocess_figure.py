@@ -329,6 +329,25 @@ def get_parameter_summary(results):
             for name, (best, quantiles) in parameters["values"].items()
         },
         "errors": get_error_table(results),
+        # For the review's settings form.
+        "chain_steps": int(provenance["chain_steps"]),
+        "local_chains": [
+            {
+                "region": int(region),
+                "steps": int(attributes.get("local_chain_steps", 0)),
+                "verdict": str(attributes.get("local_chain_verdict", "")),
+                "discard": int(
+                    attributes.get("local_chain_attrs", {}).get("discard", 0)
+                ),
+                "past_burn_in": bool(
+                    attributes.get("local_chain_attrs", {}).get(
+                        "log_prob_converged", False
+                    )
+                ),
+            }
+            for region, attributes in sorted(results["regions"].items())
+            if "local_chain" in attributes
+        ],
     }
 
 

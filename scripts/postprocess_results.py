@@ -426,6 +426,15 @@ def read_results(fname, chain_steps=None):
         for region in provenance.pop("regions"):
             group = output[f"regions/{region}"]
             regions[int(region)] = dict(group.attrs)
+            # A small region's local chain: its discard and whether its
+            # log-probability converged (see `local_chain.run_local_chain()`).
+            chain_name = regions[int(region)].get("local_chain")
+            if chain_name is not None and chain_name in output:
+                regions[int(region)]["local_chain_attrs"] = {
+                    name: output[chain_name].attrs[name]
+                    for name in ("discard", "log_prob_converged")
+                    if name in output[chain_name].attrs
+                }
             if "convergence" in group:
                 regions[int(region)]["convergence"] = [
                     (row["quantity"].decode(), *row.tolist()[1:])
