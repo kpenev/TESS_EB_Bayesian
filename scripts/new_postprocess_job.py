@@ -1,19 +1,24 @@
 #!/usr/bin/env python3
 
 """
-Create a SLURM job that post-processes the targets waiting for it.
+Create the SLURM jobs that post-process the targets waiting for it.
 
 The targets are those with status postprocess whose post-processing file is
-missing or was written for a shorter chain (TEC-153). Each runs postprocess.py
-with its local chains through launcher, a few at a time per node
-(``LAUNCHER_PPN`` in the SLURM template), the targets of the order file first:
-the longest should start first, so that they do not run alone at the end.
-When one finishes the next starts, so the list may be longer than one job can
-process; a target left unfinished resumes in the next job (local chains and
-bridge draws are kept in its post-processing file). The job is named after
-``postprocess``, never after a sampling job, so SLURM's singleton dependency
-does not make the two wait for each other. Unlike new_sampling.py, the jobs
-database is not changed.
+missing, was written for a shorter chain, or ran with other review settings
+(TEC-153, TEC-150). Each runs postprocess.py with its local chains through
+launcher, a few at a time per node (``LAUNCHER_PPN`` in the SLURM template),
+the targets of the order file first: the longest should start first, so that
+they do not run alone at the end. When one finishes the next starts, so the
+list may be longer than one job can process; a target left unfinished resumes
+in the next job (local chains and bridge draws are kept in its
+post-processing file).
+
+Targets still assigned to a sampling job (a run moves its target to
+postprocess early on, TEC-157) get one post-processing job per sampling job,
+named like it, so that SLURM's singleton dependency never runs the two at
+the same time and post-processing never reads a chain being written. The
+other targets go in one job named after ``postprocess``. Unlike
+new_sampling.py, the jobs database is not changed.
 """
 
 from datetime import datetime
@@ -191,8 +196,9 @@ def get_targets(config, target_status="postprocess"):
             post-process.
 
     Returns:
-        [(int, str)]:    Each target's TIC and its postprocess.py options
-        from the review's settings.
+        [(int, str, tuple)]:    Each target's TIC, its postprocess.py
+        options from the review's settings, and the sampling job it is
+        assigned to, (job group, job), or None.
 
     Raises:
         FileNotFoundError:    If a target waiting for post-processing has no
@@ -208,10 +214,10 @@ def get_targets(config, target_status="postprocess"):
     defaults = parse_postprocess_args(["0"])
     pending = {}
     with Session.begin() as db_session:  # pylint: disable=no-member
-        for tic_id in db_session.scalars(
-            select(SelectTable.id).where(
-                SelectTable.status == status_values[target_status]
-            )
+        for tic_id, job_group, job_id in db_session.execute(
+            select(
+                SelectTable.id, SelectTable.job_group, SelectTable.job_id
+            ).where(SelectTable.status == status_values[target_status])
         ).all():
             samples_fname = samples.format(tic_id=tic_id)
             if not path.exists(samples_fname):
@@ -222,25 +228,39 @@ def get_targets(config, target_status="postprocess"):
             chain_steps = get_chain_steps(samples_fname)
             settings = get_settings(tic_id, chain_steps, db_session, defaults)
             if is_due(tic_id, chain_steps, settings, defaults):
-                pending[tic_id] = get_options(settings, defaults)
+                pending[tic_id] = (
+                    get_options(settings, defaults),
+                    None if job_group is None else (job_group, job_id),
+                )
     first = [] if config.order is None else read_tic_ids(config.order)
     return [
-        (tic_id, pending[tic_id])
+        (tic_id, *pending[tic_id])
         for tic_id in first + sorted(set(pending).difference(first))
         if tic_id in pending
     ]
 
 
-def main(config):
-    """Create the launcher commands file and the SLURM file."""
+def write_job(targets, file_name, slurm_name, config):
+    """
+    Write one launcher job post-processing the given targets.
 
-    targets = get_targets(config)
-    if not targets:
-        print("No targets to post-process.")
-        return
-    job_name = f"postprocess-{config.job_name}"
+    Args:
+        targets([(int, str)]):    Each target's TIC and its postprocess.py
+            options, in the order to process them.
+
+        file_name(str):    Distinguishes the job's files.
+
+        slurm_name((str, str)):    The job group and job name the SLURM
+            template makes the job's name of (``TESS_EBs_<group>_<name>``).
+
+        config:    The command line configuration.
+
+    Returns:
+        str:    The SLURM file to submit.
+    """
+
     commands_fname = config.launcher_commands_fname.format(
-        hpc=config.hpc, job_name=job_name
+        hpc=config.hpc, job_name=file_name
     )
     write_file(
         commands_fname,
@@ -259,7 +279,7 @@ def main(config):
         ),
     )
     job_fname = slurm_fname.format(
-        hpc=config.hpc, mode="launcher", job_name=job_name
+        hpc=config.hpc, mode="launcher", job_name=file_name
     )
     write_file(
         job_fname,
@@ -268,17 +288,54 @@ def main(config):
                 hpc=config.hpc, mode="launcher", job_name="template"
             ),
             {
-                "nodes_per_job": config.nodes_per_job,
+                # No more nodes than targets to fill them.
+                "nodes_per_job": min(
+                    config.nodes_per_job,
+                    -(-len(targets) // tic_per_node[config.hpc]),
+                ),
                 "partition": config.partition,
-                "job_group": "postprocess",
-                "job_name": config.job_name,
+                "job_group": slurm_name[0],
+                "job_name": slurm_name[1],
                 "launcher_cmd": commands_fname,
             },
         ),
     )
+    print(f"{len(targets)} targets in {commands_fname}.")
+    return job_fname
+
+
+def main(config):
+    """
+    Create the launcher commands files and the SLURM files.
+
+    The targets still assigned to a sampling job are post-processed by a job
+    of their own, named like that sampling job (TESS_EBs_<group>_<group>-<job>)
+    so that SLURM's singleton dependency never runs the two at the same time:
+    their chains may still be written (TEC-157 comment of 2026-12-05). The
+    other targets go in one job named after ``postprocess``.
+    """
+
+    targets = get_targets(config)
+    if not targets:
+        print("No targets to post-process.")
+        return
+    by_job = {}
+    for tic_id, options, sampling_job in targets:
+        by_job.setdefault(sampling_job, []).append((tic_id, options))
+    job_fnames = []
+    for sampling_job, job_targets in sorted(
+        by_job.items(), key=lambda item: (item[0] is None, item[0] or ())
+    ):
+        if sampling_job is None:
+            file_name = f"postprocess-{config.job_name}"
+            slurm_name = ("postprocess", config.job_name)
+        else:
+            sampling_name = f"{sampling_job[0]}-{sampling_job[1]}"
+            file_name = f"postprocess-{config.job_name}-{sampling_name}"
+            slurm_name = (str(sampling_job[0]), sampling_name)
+        job_fnames.append(write_job(job_targets, file_name, slurm_name, config))
     print(
-        f"{len(targets)} targets to post-process in {commands_fname}.\n"
-        f"Submit with: sbatch {job_fname}"
+        "Submit with:\n" + "\n".join(f"sbatch {fname}" for fname in job_fnames)
     )
 
 

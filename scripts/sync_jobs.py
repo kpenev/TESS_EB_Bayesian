@@ -52,6 +52,7 @@ from datetime import datetime
 import json
 import logging
 import os
+import re
 from os import path
 import shlex
 import socket
@@ -668,6 +669,70 @@ def push_data(config):
         print("Answer yes or no.")
 
 
+def get_held_back(host_state, config):
+    """
+    Return the targets whose chains may still be written on the host.
+
+    These are the targets the host assigns to a sampling job in its queue,
+    running or pending (TEC-157 comment of 2026-12-05): a run moves its
+    target to postprocess early on, and a download can last long enough for
+    a pending job to start. Sampling jobs are named
+    ``TESS_EBs_<group>_<group>-<job>`` (see
+    slurm/<hpc>/launcher_template.slurm).
+
+    Args:
+        host_state(dict):    The host's state (see `read_state()`), with the
+            job assignments.
+
+        config:    The command line configuration (host settings).
+
+    Returns:
+        set:    The TICs not to download now.
+    """
+
+    sampling_name = re.compile(r"TESS_EBs_(\d+)_(\d+)-(\d+)$")
+    queued = set()
+    for job_name in run_on_host(config, 'squeue -h -u "$USER" -o "%j"').split():
+        parsed = sampling_name.match(job_name)
+        if parsed and parsed[1] == parsed[2]:
+            queued.add((int(parsed[1]), int(parsed[3])))
+    held_back = {
+        tic_id for tic_id, job in host_state["jobs"].items() if job in queued
+    }
+    print(
+        f"Sampling jobs queued on the host: {len(queued)}; their targets are "
+        "not downloaded now."
+    )
+    return held_back
+
+
+def download_and_render(statuses, host_state, config):
+    """
+    Download the files of the targets to post-process and render panels.
+
+    Targets assigned to a sampling job in the host's queue are not
+    downloaded now (see `get_held_back()`).
+
+    Args:
+        statuses(dict):    The merged statuses, {TIC: status}.
+
+        host_state(dict):    The host's state (see `read_state()`).
+
+        config:    The command line configuration.
+
+    Returns:
+        int:    The exit status of the first download that failed, else 0.
+    """
+
+    status = 0
+    if not config.no_download:
+        status = download_to_postprocess(
+            statuses, config, held_back=get_held_back(host_state, config)
+        )
+    launch_render(statuses, config)
+    return status
+
+
 def sync(config):
     """
     Export snapshots for the preparation machine, push the targets' data to
@@ -723,11 +788,7 @@ def sync(config):
             )
     if config.dry_run:
         push_postprocess_tables(config)
-        status = (
-            0 if config.no_download else download_to_postprocess(merged, config)
-        )
-        launch_render(merged, config)
-        return status
+        return download_and_render(merged, host_state, config)
     if to_host:
         apply_on_host(to_host, config)
     apply_status_changes(to_here, config.review_table)
@@ -738,11 +799,7 @@ def sync(config):
     save_baseline(merged, config)
     # Before the download: a failed download does not hold back settings.
     push_postprocess_tables(config)
-    status = (
-        0 if config.no_download else download_to_postprocess(merged, config)
-    )
-    launch_render(merged, config)
-    return status
+    return download_and_render(merged, host_state, config)
 
 
 def main(config):

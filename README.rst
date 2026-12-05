@@ -122,9 +122,10 @@ repository's ``scripts/`` directory unless stated otherwise.
    ``postprocess_prsa``, and starts rendering missing or outdated review
    panels in the background (log in ``results/logs/``). Juno must have
    pulled the current code, since the sync runs ``sync_jobs.py`` there. The
-   first sync ever needs ``--no-baseline``. *Planned (TEC-157):* skip
-   downloading targets assigned to a sampling job in Juno's queue (running
-   or pending).
+   first sync ever needs ``--no-baseline``. Status-6 targets assigned to a
+   sampling job in Juno's queue (running or pending) are not downloaded:
+   their chains may still be written, so they come at the first sync after
+   that job has left the queue or released them.
 
 6. **Post-process (status 6).** On Juno (for now; eventually the preparation
    machine), write the job and submit the SLURM file it prints::
@@ -138,10 +139,11 @@ repository's ``scripts/`` directory unless stated otherwise.
 
        python3 postprocess.py TIC --local-chains --num-parallel 16
 
-   *Planned (TEC-157):* one post-processing job per sampling job, with the
-   same SLURM name and ``--dependency=singleton``, so it never runs while
-   that sampling job does; a post-processing file for a shorter chain is
-   deleted and post-processing starts afresh.
+   Targets still assigned to a sampling job get one post-processing job per
+   sampling job, with that job's SLURM name and ``--dependency=singleton``,
+   so it never runs while that sampling job does (all the SLURM files are
+   printed; submit each). *Planned (TEC-147):* a post-processing file for a
+   shorter chain is deleted and post-processing starts afresh.
 
 7. **Render review panels.** Automatic after a sync (step 5). By hand::
 

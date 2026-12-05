@@ -180,7 +180,9 @@ def record_verdicts(tic_ids, dry_run):
     )
 
 
-def download_to_postprocess(statuses, config, target_status="postprocess"):
+def download_to_postprocess(
+    statuses, config, held_back=frozenset(), target_status="postprocess"
+):
     """
     Download the samples and post-processing files of the targets to
     post-process from the host.
@@ -191,6 +193,9 @@ def download_to_postprocess(statuses, config, target_status="postprocess"):
         config:    The command line configuration (host settings and
             ``dry_run``: only list what would be downloaded).
 
+        held_back(set):    Targets not to download now (their chains may
+            still be written; see sync_jobs.get_held_back()).
+
         target_status(str):    The name of the status of the targets whose
             files to download.
 
@@ -198,12 +203,17 @@ def download_to_postprocess(statuses, config, target_status="postprocess"):
         int:    The exit status of the first rsync that failed, else 0.
     """
 
-    tic_ids = [
+    waiting = [
         tic_id
         for tic_id, status in sorted(statuses.items())
         if status == status_values[target_status]
     ]
-    print(f"Targets to {target_status}: {len(tic_ids)}.")
+    tic_ids = [tic_id for tic_id in waiting if tic_id not in held_back]
+    print(
+        f"Targets to {target_status}: {len(waiting)}, of which "
+        f"{len(waiting) - len(tic_ids)} are held back (in a queued sampling "
+        "job)."
+    )
     samples_status, _, missing = download_files(
         samples, tic_ids, config, "samples files"
     )
