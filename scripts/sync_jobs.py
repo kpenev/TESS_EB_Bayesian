@@ -60,7 +60,6 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
-import h5py
 from sqlalchemy import create_engine, delete, insert, select, update
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import NullPool
@@ -73,8 +72,9 @@ from bui.select_ticids.data_model import (
     get_ticid_select_tables,
     status_names,
 )
-from paths import cache_db, postprocess, samples
+from paths import cache_db
 from push_cache import add_host_arguments, push
+from sync_postprocess import download_to_postprocess, launch_render
 
 _logger = logging.getLogger(__name__)
 
@@ -121,6 +121,13 @@ def parse_command_line():
         action="store_true",
         help="Do not download the samples files of the targets to "
         "post-process.",
+    )
+    parser.add_argument(
+        "--no-render",
+        action="store_true",
+        help="Do not start rendering the review panels (best fit, "
+        "convergence, corner) of the targets to post-process in the "
+        "background when some are missing or out of date.",
     )
     parser.add_argument(
         "--exchange-dir",
@@ -661,201 +668,6 @@ def push_data(config):
         print("Answer yes or no.")
 
 
-def download_files(pattern, tic_ids, config, description):
-    """
-    Download one kind of file of the given targets from the host.
-
-    Args:
-        pattern(str):    The file name here, with ``{tic_id}`` substituted
-            (see paths.py); the host's is at the same place relative to its
-            repository.
-
-        tic_ids([int]):    The targets.
-
-        config:    The command line configuration (host settings and
-            ``dry_run``: only list what would be downloaded).
-
-        description(str):    What the files are, for the messages.
-
-    Returns:
-        (int, [str], [str]):    The exit status of rsync, the names of the
-        files transferred, and those missing on the host (and here).
-
-    Raises:
-        RuntimeError:    If the directory here does not exist (on both
-            machines it is a link to storage outside the repository).
-    """
-
-    destination = path.dirname(pattern)
-    if not path.isdir(destination):
-        raise RuntimeError(
-            f"No directory {destination} for the {description}: link it to "
-            "storage outside the repository."
-        )
-    source = path.join(
-        config.remote_repository,
-        path.relpath(destination, path.dirname(scripts_dir)),
-    )
-    fnames = [
-        path.basename(pattern.format(tic_id=tic_id)) for tic_id in tic_ids
-    ]
-    with TemporaryDirectory() as temp_dir:
-        list_fname = path.join(temp_dir, "to_download.txt")
-        with open(list_fname, "w", encoding="ascii") as list_file:
-            list_file.write("".join(fname + "\n" for fname in fnames))
-        # Trailing slashes: both directories may be links. Itemized lines end
-        # with the name of each file transferred.
-        result = subprocess.run(
-            [
-                "rsync",
-                "-a",
-                "--itemize-changes",
-                "--ignore-missing-args",
-                *(["--dry-run"] if config.dry_run else []),
-                f"--files-from={list_fname}",
-                f"{config.host}:{source}/",
-                destination + "/",
-            ],
-            check=False,
-            stdout=subprocess.PIPE,
-            text=True,
-        )
-    transferred = {
-        line.split()[-1] for line in result.stdout.splitlines()
-    } & set(fnames)
-    missing = [
-        fname
-        for fname in fnames
-        if fname not in transferred
-        and not path.exists(path.join(destination, fname))
-    ]
-    print(
-        f"{description.capitalize()} "
-        f"{'to download' if config.dry_run else 'downloaded'}: "
-        f"{len(transferred)}, missing on the host: {len(missing)}."
-    )
-    for fname in sorted(transferred):
-        print(f"   {'would download' if config.dry_run else 'got'} {fname}")
-    if result.returncode:
-        print(
-            f"Downloading the {description} failed (exit {result.returncode})."
-        )
-    return result.returncode, sorted(transferred), missing
-
-
-def check_postprocess_files(fnames):
-    """
-    Remove post-processing files copied while they were being written.
-
-    A file is written to during post-processing (local chains, draws), so a
-    copy may be inconsistent; one that cannot be read, or has no results yet
-    (``stop_reason``), is removed and reported, and the next sync copies it
-    again.
-
-    Args:
-        fnames([str]):    The names of the files downloaded (in the
-            directory of paths.postprocess).
-    """
-
-    for fname in fnames:
-        full_fname = path.join(path.dirname(postprocess), fname)
-        try:
-            with h5py.File(full_fname, "r") as results:
-                if "stop_reason" not in results.attrs:
-                    raise KeyError("no results yet")
-        except (OSError, KeyError) as error:
-            os.remove(full_fname)
-            print(
-                f"   removed {fname}: copied while being written, or before "
-                f"its first results ({error}); the next sync copies it again."
-            )
-
-
-def record_verdicts(tic_ids, dry_run):
-    """
-    Fill the verdict columns of postprocess_prsa from the files here.
-
-    For each target with a post-processing file here, its row (created if
-    missing) gets the file's ``chain_steps``, ``stop_reason``,
-    ``converged`` and ``git_hash``; the settings columns are left alone.
-
-    Args:
-        tic_ids([int]):    The targets.
-
-        dry_run(bool):    Only count the rows that would change.
-    """
-
-    changed = 0
-    with Session.begin() as session:  # pylint: disable=no-member
-        for tic_id in tic_ids:
-            fname = postprocess.format(tic_id=tic_id)
-            if not path.exists(fname):
-                continue
-            with h5py.File(fname, "r") as results:
-                verdict = {
-                    "chain_steps": int(results.attrs["chain_steps"]),
-                    "stop_reason": str(results.attrs["stop_reason"]),
-                    "converged": bool(results.attrs["converged"]),
-                    "git_hash": str(results.attrs["git_hash"]),
-                }
-            row = session.get(PostprocessSettings, tic_id)
-            if row is not None and all(
-                getattr(row, name) == value for name, value in verdict.items()
-            ):
-                continue
-            changed += 1
-            if dry_run:
-                continue
-            if row is None:
-                row = PostprocessSettings(id=tic_id)
-                session.add(row)
-            for name, value in verdict.items():
-                setattr(row, name, value)
-    print(
-        f"Post-processing verdicts {'to record' if dry_run else 'recorded'}: "
-        f"{changed}."
-    )
-
-
-def download_to_postprocess(statuses, config, status_name="postprocess"):
-    """
-    Download the samples and post-processing files of the targets to
-    post-process from the host.
-
-    Args:
-        statuses(dict):    The merged statuses, {TIC: status}.
-
-        config:    The command line configuration (host settings and
-            ``dry_run``: only list what would be downloaded).
-
-        status_name(str):    The name of the status of the targets whose
-            files to download.
-
-    Returns:
-        int:    The exit status of the first rsync that failed, else 0.
-    """
-
-    tic_ids = [
-        tic_id
-        for tic_id, status in sorted(statuses.items())
-        if status_names.get(status) == status_name
-    ]
-    print(f"Targets to {status_name}: {len(tic_ids)}.")
-    samples_status, _, missing = download_files(
-        samples, tic_ids, config, "samples files"
-    )
-    for fname in missing:
-        print(f"   missing on {config.host}: {fname}")
-    # Missing post-processing files are those not post-processed yet.
-    results_status, fnames, _ = download_files(
-        postprocess, tic_ids, config, "post-processing files"
-    )
-    if not config.dry_run:
-        check_postprocess_files(fnames)
-    record_verdicts(tic_ids, config.dry_run)
-    return samples_status or results_status
-
-
 def sync(config):
     """
     Export snapshots for the preparation machine, push the targets' data to
@@ -911,9 +723,11 @@ def sync(config):
             )
     if config.dry_run:
         push_postprocess_tables(config)
-        return (
+        status = (
             0 if config.no_download else download_to_postprocess(merged, config)
         )
+        launch_render(merged, config)
+        return status
     if to_host:
         apply_on_host(to_host, config)
     apply_status_changes(to_here, config.review_table)
@@ -924,7 +738,11 @@ def sync(config):
     save_baseline(merged, config)
     # Before the download: a failed download does not hold back settings.
     push_postprocess_tables(config)
-    return 0 if config.no_download else download_to_postprocess(merged, config)
+    status = (
+        0 if config.no_download else download_to_postprocess(merged, config)
+    )
+    launch_render(merged, config)
+    return status
 
 
 def main(config):
