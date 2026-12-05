@@ -181,26 +181,16 @@ def update_job(  # pylint: disable=too-many-arguments,too-many-locals
             f"Got {len(job_entries)} instead of {expected_num_tics} entries for"
             f" job group {group_id}, job {job_id} on {config.hpc}"
         )
-    status_extra = f"--continue-status {config.continue_status}"
-    if config.changed_likelihood_statuses:
-        status_extra += " --changed-likelihood-statuses " + " ".join(
-            str(s) for s in config.changed_likelihood_statuses
-        )
-    if config.ignore_git_hash:
-        status_extra += " --ignore-git-hash"
-    elif config.update_git_hash:
-        status_extra += " --update-git-hash"
-
+    # The status arguments and other options come from the job group's file
+    # makers (see new_sampling.get_file_makers()).
     cmd_substitutions = []
     added_tic_ids = []
     for entry in job_entries:
         substitution = {"job_id": job_id, "ticid": getattr(entry, "id", None)}
-        if entry is not None and (
+        if entry is None or not (
             entry.status == config.continue_status
             or entry.status in config.changed_likelihood_statuses
         ):
-            substitution["extra_cmdline"] = status_extra
-        else:
             if entry is not None:
                 entry.job_id = None
                 entry.job_group = None
@@ -208,7 +198,6 @@ def update_job(  # pylint: disable=too-many-arguments,too-many-locals
             replacement.job_group = group_id
             replacement.job_id = job_id
             substitution["ticid"] = replacement.id
-            substitution["extra_cmdline"] = status_extra
             added_tic_ids.append(replacement.id)
         cmd_substitutions.append(substitution)
     copy_seeded_samples(added_tic_ids)
@@ -232,7 +221,7 @@ def update_job_group(config):
         )[0]
         config.hpc = job_group.hpc
         config.nodes_per_job = job_group.nodes_per_job
-        make_file = get_file_makers(job_group.id, config)
+        make_file = get_file_makers(job_group, config)
         pending_tics = get_pending_tics(config, SelectTICTable, db_session)
 
         job_ids = range(job_group.num_jobs)

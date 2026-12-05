@@ -291,6 +291,10 @@ class HDFBackend(Backend):
         self.flush_seconds = flush_seconds
         self._steps_since_flush = 0
         self._last_flush = monotonic()
+        # Called with no arguments after each buffer of steps that
+        # save_step() writes to the HDF5 file (e.g. to note that a run has
+        # made progress); None calls nothing.
+        self.after_flush = None
         self.unsaved_steps_fname = (
             os.path.splitext(filename)[0] + ".unsaved_steps"
             if unsaved_steps_fname is None
@@ -597,6 +601,9 @@ class HDFBackend(Backend):
                 )
                 self._steps_since_flush = 0
                 self._last_flush = monotonic()
+            else:
+                if self.after_flush is not None:
+                    self.after_flush()
 
 
 class TempHDFBackend:

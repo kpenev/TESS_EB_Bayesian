@@ -6,7 +6,11 @@ import shutil
 from sqlalchemy import update, select
 
 from bui.db_interface import Session
-from bui.select_ticids.data_model import JobGroup, get_ticid_select_tables
+from bui.select_ticids.data_model import (
+    JobGroup,
+    get_ticid_select_tables,
+    status_values,
+)
 from paths import slurm_fname, samples, samples_seeded
 from command_line_util import (
     create_parser,
@@ -150,19 +154,44 @@ class FileFromTemplate:
 # pylint: enable=too-few-public-methods
 
 
-def get_file_makers(group_id, config):
-    """Return instances of :class:`FileFromTemplate`_ for creating job files."""
+def get_status_args(config):
+    """
+    Return mcmc_sampling.py's status arguments for a job file.
 
-    extra_cmdline = f"--continue-status {config.continue_status}"
+    They state which statuses the job expects its targets to have; the
+    launcher loop replaces them once a run moved its target to postprocess
+    (TEC-157).
+    """
+
+    status_args = f"--continue-status {config.continue_status}"
     if config.changed_likelihood_statuses:
-        extra_cmdline += " --changed-likelihood-statuses " + " ".join(
+        status_args += " --changed-likelihood-statuses " + " ".join(
             str(s) for s in config.changed_likelihood_statuses
         )
-    if getattr(config, "update_git_hash", False):
-        extra_cmdline += " --update-git-hash"
+    return status_args
+
+
+def get_file_makers(job_group, config):
+    """
+    Return instances of :class:`FileFromTemplate`_ for creating job files.
+
+    Args:
+        job_group(JobGroup):    The job group, as in the jobs database.
+
+        config:    The command line configuration.
+    """
+
+    extra_cmdline = ""
+    if getattr(config, "ignore_git_hash", False):
+        extra_cmdline = "--ignore-git-hash"
+    elif getattr(config, "update_git_hash", False):
+        extra_cmdline = "--update-git-hash"
     substitutions = {
         "hpc": config.hpc,
-        "job_group": group_id,
+        "job_group": job_group.id,
+        "review_table": job_group.select_tic_table,
+        "postprocess_status": status_values["postprocess"],
+        "status_args": get_status_args(config),
         "partition": config.partition,
         "mode": "launcher",
         "nodes_per_job": config.nodes_per_job,
@@ -292,7 +321,7 @@ def create_job_group(config):
         )
         db_session.add(job_group)
         db_session.flush()
-        make_file = get_file_makers(job_group.id, config)
+        make_file = get_file_makers(job_group, config)
         pending_tics = get_pending_tics(config, SelectTICTable, db_session)
         assert len(pending_tics) >= num_tics * config.num_jobs, (
             f"Only {len(pending_tics)} TICs pending, "

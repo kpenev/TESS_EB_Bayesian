@@ -100,11 +100,13 @@ repository's ``scripts/`` directory unless stated otherwise.
    ``continue_sampling.py`` swaps targets no longer to be sampled (e.g. status
    6) out of the group's jobs and fills the slots with targets to sample.
    Each target runs ``mcmc_sampling.py``, retried up to 100 times per job.
-   *Planned (TEC-157):* after the first batch of steps of a run is saved,
-   ``mcmc_sampling.py`` sets the status to 6 (from 4 or 5); the job's retry
-   loop reads the status after each attempt and continues with
-   ``--continue-status 6`` once it flipped, and stops retrying a target the
-   status check refuses.
+   At its start it refuses a target not in a job group, or whose status is
+   not the one its job file expects (exit code 4; the job stops retrying
+   it). After the first batch of steps of a run is saved, it sets the
+   status to 6 (from 4 or 5). The retry loop reads the status after each
+   attempt and continues with ``--continue-status 6`` once a run flipped it.
+   A status-6 target left in its job slot is refused by the next job run, and
+   its slot stays idle until ``continue_sampling.py`` swaps it out.
 
 5. **Sync (any time; after reviews, before and after jobs).** Here::
 
