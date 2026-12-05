@@ -569,6 +569,9 @@ def plot_groups(labels, plot_data, ranges, discarded, config):
             color=color,
             labels=list(plot_data.columns),
             plot_density=False,
+            # Keeps the axis labels clear of the (rotated) tick labels.
+            labelpad=0.3,
+            max_n_ticks=4,
             plot_contours=False,
             data_kwargs=(
                 {"alpha": 0.2, "ms": 1.0}
@@ -588,6 +591,10 @@ def plot_groups(labels, plot_data, ranges, discarded, config):
             )
         )
     rescale_histograms(figure, len(plot_data.columns))
+    # Wider gaps than corner's (every call resets them): tick labels of
+    # neighbouring panels do not overlap, and the axis labels moved out by
+    # labelpad fit in the margins.
+    figure.subplots_adjust(left=0.12, bottom=0.12, wspace=0.15, hspace=0.15)
     figure.legend(handles=legend_handles, loc="upper right")
     pyplot.savefig(config.corner_plot_fname.format(tic_id=config.tic_id))
     pyplot.close(figure)
