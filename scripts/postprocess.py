@@ -13,7 +13,8 @@ is tested (group_convergence.py). Correcting the posterior for the weights is
 not implemented yet.
 """
 
-from os import path
+from glob import glob
+from os import path, remove
 import logging
 
 from configargparse import ArgumentParser, DefaultsFormatter
@@ -671,6 +672,48 @@ def get_found_by(region, labels, coarse_labels):
     return "whole" if numpy.unique(coarse_labels).size == 1 else "split"
 
 
+def start_results_file(chain_steps, config):
+    """
+    Start the post-processing file afresh if the chain grew since it began.
+
+    Everything in the file depends on the chain's length: the groups and
+    regions, the bridge draws (tied to the samples) and the confined local
+    chains (tied to the region boundaries). So a file whose results are for
+    another length (its ``chain_steps``) is deleted together with its local
+    chains' unsaved-steps files, and post-processing starts afresh (TEC-147
+    comment of 2026-12-05). A file without results (an interrupted run) is
+    continued: its local chains resume and its draws are reused. Its chain
+    cannot have grown meanwhile, since a target goes back to sampling only
+    after its completed results were reviewed.
+
+    Args:
+        chain_steps(int):    The chain's current length.
+
+        config:    The command line configuration.
+    """
+
+    fname = config.postprocess_fname_pattern.format(tic_id=config.tic_id)
+    if not path.exists(fname):
+        return
+    with h5py.File(fname, "r") as results:
+        done_for = results.attrs.get("chain_steps")
+    if done_for is None or int(done_for) == chain_steps:
+        return
+    side_files = glob(f"{path.splitext(fname)[0]}.*.unsaved_steps")
+    for stale_fname in [fname] + side_files:
+        remove(stale_fname)
+    _logger.warning(
+        "TIC %d: the post-processing file %s has results for a chain of %d "
+        "steps, which now has %d: deleted it and %d unsaved-steps files, "
+        "starting afresh.",
+        config.tic_id,
+        repr(fname),
+        done_for,
+        chain_steps,
+        len(side_files),
+    )
+
+
 def declare_converged(main_chain, labels, small_regions, config):
     """
     Mark the local chains the review declared converged.
@@ -856,6 +899,8 @@ def main(config, main_chain=None):
 
     if main_chain is None:
         main_chain = MainChain(config)
+    if config.local_chains:
+        start_results_file(main_chain.backend.iteration, config)
     _logger.info(
         "TIC %d: %d steps after burn-in %d (every %d), %d walkers.",
         config.tic_id,

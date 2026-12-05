@@ -142,8 +142,10 @@ repository's ``scripts/`` directory unless stated otherwise.
    Targets still assigned to a sampling job get one post-processing job per
    sampling job, with that job's SLURM name and ``--dependency=singleton``,
    so it never runs while that sampling job does (all the SLURM files are
-   printed; submit each). *Planned (TEC-147):* a post-processing file for a
-   shorter chain is deleted and post-processing starts afresh.
+   printed; submit each). A post-processing file whose results are for a
+   shorter chain (the main chain was extended) is deleted and
+   post-processing starts afresh; the next sync then deletes the region
+   decisions made for the old chain.
 
 7. **Render review panels.** Automatic after a sync (step 5). By hand::
 

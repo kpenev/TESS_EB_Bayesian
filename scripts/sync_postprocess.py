@@ -15,9 +15,14 @@ import sys
 from tempfile import TemporaryDirectory
 
 import h5py
+from sqlalchemy import delete
 
 from bui.db_interface import Session
-from bui.select_ticids.data_model import PostprocessSettings, status_values
+from bui.select_ticids.data_model import (
+    PostprocessRegionDecision,
+    PostprocessSettings,
+    status_values,
+)
 from bui.select_ticids.path_util import get_render_dir
 from paths import postprocess, results_dir, samples
 
@@ -140,7 +145,10 @@ def record_verdicts(tic_ids, dry_run):
 
     For each target with a post-processing file here, its row (created if
     missing) gets the file's ``chain_steps``, ``stop_reason``,
-    ``converged`` and ``git_hash``; the settings columns are left alone.
+    ``converged`` and ``git_hash``; the settings columns are left alone. A
+    new verdict also deletes the target's region decisions made for another
+    chain length (postprocess_prsa_regions): its regions were numbered anew
+    (TEC-147 comment of 2026-12-05).
 
     Args:
         tic_ids([int]):    The targets.
@@ -149,6 +157,7 @@ def record_verdicts(tic_ids, dry_run):
     """
 
     changed = 0
+    stale_decisions = 0
     with Session.begin() as session:  # pylint: disable=no-member
         for tic_id in tic_ids:
             fname = postprocess.format(tic_id=tic_id)
@@ -174,9 +183,17 @@ def record_verdicts(tic_ids, dry_run):
                 session.add(row)
             for name, value in verdict.items():
                 setattr(row, name, value)
+            stale_decisions += session.execute(
+                delete(PostprocessRegionDecision).where(
+                    PostprocessRegionDecision.tic_id == tic_id,
+                    PostprocessRegionDecision.chain_steps
+                    != verdict["chain_steps"],
+                )
+            ).rowcount
     print(
         f"Post-processing verdicts {'to record' if dry_run else 'recorded'}: "
-        f"{changed}."
+        f"{changed}; region decisions for other chain lengths deleted: "
+        f"{stale_decisions}."
     )
 
 
