@@ -11,6 +11,161 @@ Relevant articles:
 
 * `A Data-driven Spectral Model of Main Sequence Stars in Gaia DR3 <https://ui.adsabs.harvard.edu/abs/2024arXiv240719016A/abstract>`_
 
+Workflow
+--------
+
+Every target moves through the statuses of the review table (``sample_prsa``
+in ``scripts/TESS_EBs.db``; the single definition is ``status_names`` in
+``scripts/bui/select_ticids/data_model.py``). Parts marked *planned* are agreed
+but not built yet (Jira issue in brackets).
+
+====== ================== ===================================================
+Status Name               Meaning and who changes it
+====== ================== ===================================================
+0      unreviewed         Light curve plotted, nothing else. Review in the BUI
+                          moves it to *prepare* (good light curve: correct BLS
+                          period, deep enough eclipses) or *bad*.
+1      bad                Cannot be sampled (e.g. possible exoplanet, eclipse
+                          depths inconsistent between sectors). Ignored by
+                          everything.
+2      prepare            Picked up by ``prepare_batch.sh`` on the
+                          preparation machine. Review of its preparation
+                          plots moves it to *fix* or *sample*.
+3      fix                Ignored by everything.
+4      sample             Put in SLURM jobs by ``new_sampling.py`` /
+                          ``continue_sampling.py`` to start or extend its main
+                          chain.
+5      changed_likelihood As *sample*, but its chain restarts under the new
+                          likelihood.
+6      postprocess        Sampling stopped: post-processed, then reviewed in
+                          the BUI, which moves it to *sample*,
+                          *changed_likelihood* or *release*, or keeps it
+                          here with changed post-processing settings.
+7      prepare_failed     Set automatically when a preparation fails (back to
+                          *prepare* when one succeeds).
+8      release            Accepted: ready for a release file.
+9      finished           Release file written (set by the release script).
+====== ================== ===================================================
+
+Machines: this review machine (BUI, database, chains to review; source of
+truth for statuses and review settings), the preparation machine (128 CPUs,
+reached only through a VPN, so its commands are run there by hand) and Juno
+(sampling, and post-processing for now). The preparation machine and this
+one share a Syncthing folder (``EXCHANGE_DIR``: ``/mnt/data0/TESS_EBs_exchange``
+there, ``/mnt/md2/TESS_EBs/exchange`` here); light curves come from the
+preparation machine. Juno is reached with ``ssh kxp174430@juno``; its
+repository is ``~/projects/git/TESS_EB_Bayesian`` (``git pull`` there after
+pushing changes), its environment ``py314``. Commands below run from the
+repository's ``scripts/`` directory unless stated otherwise.
+
+1. **Review light curves (status 0).** Render the light-curve plots, start
+   the BUI and review::
+
+       python3 bui/select_ticids/plots.py lightcurve --table-name sample_prsa --num-parallel 8
+       cd bui && python3 manage.py runserver 8001
+
+   then open ``http://localhost:8001/select_ticids/sample_prsa/lightcurve/``
+   and set each target to *prepare* or *bad*.
+
+2. **Prepare (status 2).** First sync here, so the preparation machine gets
+   the current statuses, exclusions and bad-SED settings (step 5)::
+
+       EXCHANGE_DIR=/mnt/md2/TESS_EBs/exchange python3 sync_jobs.py
+
+   On the preparation machine (as ``kpenev``, environment ``tess-ebs``), start
+   a batch; rerunning resumes, and picks up targets added since::
+
+       EXCHANGE_DIR=/mnt/data0/TESS_EBs_exchange setsid nohup ./prepare_batch.sh OUTPUT_DIR [--priority TIC_LIST] > OUTPUT_DIR.log 2>&1 < /dev/null &
+
+   Each finished target is exported to the exchange folder. Here, install
+   the exported targets for review (failed preparations get status 7)::
+
+       python3 install_prepared.py /mnt/md2/TESS_EBs/exchange
+
+3. **Review preparations.** In the BUI,
+   ``http://localhost:8001/select_ticids/sample_prsa/prepare/``: set each
+   target to *sample* or *fix*; data exclusions and bad-SED settings changed
+   there are applied with "apply and re-prepare", which queues a new
+   preparation.
+
+4. **Sample (status 4, 5).** Sync here first (step 5): it pushes the light
+   curves, prepared samples files and cache rows of the targets to sample to
+   Juno. On Juno, from ``scripts/`` (``conda run -n py314 python3 ...``),
+   create a job group or refill an existing one::
+
+       python3 new_sampling.py sample_prsa --hpc juno --nodes-per-job 8 --num-jobs 4 -d "DESCRIPTION" --update-git-hash
+       python3 continue_sampling.py JOB_GROUP --update-git-hash [--add-jobs N]
+
+   and submit the SLURM file each prints (``sbatch slurm/juno/...``).
+   ``continue_sampling.py`` swaps targets no longer to be sampled (e.g. status
+   6) out of the group's jobs and fills the slots with targets to sample.
+   Each target runs ``mcmc_sampling.py``, retried up to 100 times per job.
+   *Planned (TEC-157):* after the first batch of steps of a run is saved,
+   ``mcmc_sampling.py`` sets the status to 6 (from 4 or 5); the job's retry
+   loop reads the status after each attempt and continues with
+   ``--continue-status 6`` once it flipped, and stops retrying a target the
+   status check refuses.
+
+5. **Sync (any time; after reviews, before and after jobs).** Here::
+
+       EXCHANGE_DIR=/mnt/md2/TESS_EBs/exchange python3 sync_jobs.py [--dry-run] [--no-download] [--no-render]
+
+   It exports database snapshots for the preparation machine, pushes the
+   targets' data to Juno, merges the statuses of both machines (asking about
+   conflicts), copies Juno's job assignments here, sends the post-processing
+   settings tables to Juno, downloads the samples and post-processing files of
+   the status-6 targets (into ``results/samples`` and ``results/postprocess``,
+   links to ``/mnt/md2/TESS_EBs/gen2/finished_samples`` and
+   ``/mnt/md2/TESS_EBs/gen2/postprocess``), records their verdicts in
+   ``postprocess_prsa``, and starts rendering missing or outdated review
+   panels in the background (log in ``results/logs/``). Juno must have
+   pulled the current code, since the sync runs ``sync_jobs.py`` there. The
+   first sync ever needs ``--no-baseline``. *Planned (TEC-157):* skip
+   downloading targets assigned to a sampling job in Juno's queue (running
+   or pending).
+
+6. **Post-process (status 6).** On Juno (for now; eventually the preparation
+   machine), write the job and submit the SLURM file it prints::
+
+       python3 new_postprocess_job.py [--order TIC_LIST_FILE] [--nodes-per-job 2]
+
+   It takes every status-6 target whose post-processing file is missing, is
+   for a shorter chain, or ran with other review settings, and passes each
+   its settings; targets listed in the order file (e.g. those expected to
+   take longest) go first. A target can also be post-processed by hand::
+
+       python3 postprocess.py TIC --local-chains --num-parallel 16
+
+   *Planned (TEC-157):* one post-processing job per sampling job, with the
+   same SLURM name and ``--dependency=singleton``, so it never runs while
+   that sampling job does; a post-processing file for a shorter chain is
+   deleted and post-processing starts afresh.
+
+7. **Render review panels.** Automatic after a sync (step 5). By hand::
+
+       python3 bui/select_ticids/plots.py best --table-name sample_prsa --limit-to-statuses 6 --num-parallel 4
+       python3 bui/select_ticids/plots.py convergence --table-name sample_prsa --limit-to-statuses 6 --num-parallel 8
+       python3 bui/select_ticids/plots.py corner --table-name sample_prsa --limit-to-statuses 6 --num-parallel 4
+
+   Panels newer than their source files are kept.
+
+8. **Review post-processing.** In the BUI,
+   ``http://localhost:8001/select_ticids/sample_prsa/sampling/``: the best
+   fit, the post-processing figure, the parameter table of the combined
+   posterior, the table of each quantile's error by what extending would
+   reduce it, the groups' corner plot, and the post-processing settings form.
+   Set *release* to accept, *sample* to extend the main chain,
+   *changed_likelihood* to restart it, or keep the target at *postprocess*
+   and save changed settings (draw and local-chain caps, accepted error,
+   note, local chains declared converged); the next post-processing job then
+   reruns it.
+
+9. **Release (status 8).** *Planned (TEC-156):* the release script writes
+   each accepted target's release file from its post-processing results,
+   appends its regions to ``data/region_weights.tsv`` and sets the status
+   to 9. ``prepare_sample_release.py`` still uses its own single burn-in
+   (TEC-151).
+
 TODO:
 If the system you're running on can't compile batman due to not having OpenMP, clone the batman repository and edit setup.py->compiler_has_openmp() to return false. pip3 install . in
 that directory instead of running pip3 install batman-package. Don't forget to leave the batman directory before trying to check if you can successfully import batman.
