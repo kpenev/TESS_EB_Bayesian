@@ -149,14 +149,10 @@ class PostprocessSettings(
     note: Mapped[str | None] = mapped_column(
         doc="The reviewer's reason for the settings (human readable)."
     )
-    requested: Mapped[datetime | None] = mapped_column(
-        TIMESTAMP,
-        doc="When the settings last changed; post-processing is due again "
-        "when this is later than applied.",
-    )
-    applied: Mapped[datetime | None] = mapped_column(
-        TIMESTAMP,
-        doc="When post-processing last ran with the settings.",
+    chain_steps: Mapped[int | None] = mapped_column(
+        doc="The length of the chain the last run post-processed (the verdict "
+        "below is that run's; filled here from its post-processing file). "
+        "Region decisions with another chain_steps are out of date."
     )
     stop_reason: Mapped[str | None] = mapped_column(
         doc="The last run's verdict: converged, or what the review is for."
