@@ -119,6 +119,100 @@ if not inspect(db_engine).has_table(PrepareRequest.__tablename__):
     PrepareRequest.__table__.create(db_engine)
 
 
+class PostprocessSettings(
+    SelectTICIDBase
+):  # pylint: disable=too-few-public-methods
+    """
+    A target's post-processing settings from the review, and its last verdict.
+
+    One row per post-processed target (``id`` is the TIC, as in
+    ``sample_prsa``). A null setting means the post-processing default. The
+    settings stay in force for every later run (TEC-150 comment of
+    2026-12-03); the decisions about single regions are in
+    `PostprocessRegionDecision`.
+    """
+
+    __tablename__ = "postprocess_prsa"
+
+    max_draws: Mapped[int | None] = mapped_column(
+        doc="Bridge draws per half allowed (default: postprocess.py's "
+        "--extension-max-draws)."
+    )
+    max_local_steps: Mapped[int | None] = mapped_column(
+        doc="Local-chain steps allowed (default: postprocess.py's "
+        "--extension-max-local-steps)."
+    )
+    accepted_error: Mapped[float | None] = mapped_column(
+        doc="The limit on each quantile's error accepted at review instead of "
+        "the default (postprocess.py's --convergence-max-error)."
+    )
+    note: Mapped[str | None] = mapped_column(
+        doc="The reviewer's reason for the settings (human readable)."
+    )
+    requested: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP,
+        doc="When the settings last changed; post-processing is due again "
+        "when this is later than applied.",
+    )
+    applied: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP,
+        doc="When post-processing last ran with the settings.",
+    )
+    stop_reason: Mapped[str | None] = mapped_column(
+        doc="The last run's verdict: converged, or what the review is for."
+    )
+    converged: Mapped[bool | None] = mapped_column(
+        doc="Whether the last run converged."
+    )
+    git_hash: Mapped[str | None] = mapped_column(
+        doc="The code the last run used."
+    )
+
+
+class PostprocessRegionDecision(
+    SelectTICIDBase
+):  # pylint: disable=too-few-public-methods
+    """
+    A review decision about one region of a post-processed target.
+
+    Regions are numbered by each post-processing run, so a decision names the
+    run by the chain length it post-processed. After the main chain is
+    extended, all of a target's decisions are deleted and its confined chains
+    restarted (TEC-150 comment of 2026-12-04).
+    """
+
+    __tablename__ = "postprocess_prsa_regions"
+
+    tic_id: Mapped[int] = mapped_column(
+        ForeignKey(
+            f"{PostprocessSettings.__tablename__}.id",
+            onupdate="CASCADE",
+            ondelete="CASCADE",
+        ),
+        nullable=False,
+        doc="The target.",
+    )
+    action: Mapped[str] = mapped_column(
+        nullable=False,
+        doc="declare_converged (a small region's local chain) or sample_alone "
+        "(a large group sampled confined to its region, TEC-152).",
+    )
+    region: Mapped[int] = mapped_column(
+        nullable=False,
+        doc="The region's number in the post-processing of chain_steps.",
+    )
+    chain_steps: Mapped[int] = mapped_column(
+        nullable=False,
+        doc="The length of the chain whose post-processing numbered the "
+        "regions.",
+    )
+
+
+for _table in (PostprocessSettings, PostprocessRegionDecision):
+    if not inspect(db_engine).has_table(_table.__tablename__):
+        _table.__table__.create(db_engine)
+
+
 def get_ticids(plot_dir):
     """
     Return the TIC IDs with corresponding plots in the given directory.
