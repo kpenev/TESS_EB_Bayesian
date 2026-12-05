@@ -61,13 +61,15 @@ import sys
 from tempfile import TemporaryDirectory
 
 import h5py
-from sqlalchemy import create_engine, select, update
+from sqlalchemy import create_engine, delete, insert, select, update
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import NullPool
 
 from bui.db_interface import Session, db_fname
 from bui.select_ticids.data_model import (
     JobGroup,
+    PostprocessRegionDecision,
+    PostprocessSettings,
     get_ticid_select_tables,
     status_names,
 )
@@ -80,6 +82,10 @@ scripts_dir = path.dirname(path.abspath(__file__))
 # Files in the host's home directory used to exchange data with it.
 remote_snapshot_fname = ".tess_ebs_sync_snapshot.db"
 remote_changes_fname = ".tess_ebs_sync_changes.json"
+remote_tables_fname = ".tess_ebs_sync_postprocess_tables.json"
+# The review's post-processing tables, owned by this machine; the regions'
+# table refers to the settings' table, so it comes second.
+postprocess_tables = (PostprocessSettings, PostprocessRegionDecision)
 
 
 def parse_command_line():
@@ -127,6 +133,12 @@ def parse_command_line():
         "--apply-status-changes",
         metavar="CHANGES_JSON",
         help="Internal: run on the host to apply the given status changes.",
+    )
+    parser.add_argument(
+        "--replace-postprocess-tables",
+        metavar="TABLES_JSON",
+        help="Internal: run on the host to replace its post-processing "
+        "tables with the given rows.",
     )
     add_host_arguments(parser)
     return parser.parse_args()
@@ -371,26 +383,31 @@ def run_on_host(config, command):
     ).stdout
 
 
-def apply_on_host(changes, config):
+def run_with_data_on_host(data, remote_fname, option, config):
     """
-    Apply status changes on the host (see `apply_status_changes()`).
+    Send data to the host as JSON and run this script there on it.
+
+    Args:
+        data:    The data, JSON serializable.
+
+        remote_fname(str):    The file in the host's home directory.
+
+        option(str):    The option of this script taking the file.
+
+        config:    The command line configuration (host settings and
+            ``review_table``).
 
     Raises:
-        subprocess.CalledProcessError:    If the host did not apply them; its
-            error is shown, and nothing was changed there.
+        subprocess.CalledProcessError:    If the host failed; its error is
+            shown.
     """
 
     with TemporaryDirectory() as temp_dir:
-        changes_fname = path.join(temp_dir, "changes.json")
-        with open(changes_fname, "w", encoding="ascii") as changes_file:
-            json.dump(changes, changes_file)
+        data_fname = path.join(temp_dir, "data.json")
+        with open(data_fname, "w", encoding="ascii") as data_file:
+            json.dump(data, data_file)
         subprocess.run(
-            [
-                "rsync",
-                "-a",
-                changes_fname,
-                f"{config.host}:{remote_changes_fname}",
-            ],
+            ["rsync", "-a", data_fname, f"{config.host}:{remote_fname}"],
             check=True,
         )
     run_on_host(
@@ -401,12 +418,123 @@ def apply_on_host(changes, config):
                 "sync_jobs.py",
                 "--review-table",
                 config.review_table,
-                "--apply-status-changes",
+                option,
             ]
         )
         # Outside the quoting, for the host's shell to expand.
-        + f' "$HOME/{remote_changes_fname}"',
+        + f' "$HOME/{remote_fname}"',
     )
+
+
+def apply_on_host(changes, config):
+    """
+    Apply status changes on the host (see `apply_status_changes()`).
+
+    Raises:
+        subprocess.CalledProcessError:    If the host did not apply them; its
+            error is shown, and nothing was changed there.
+    """
+
+    run_with_data_on_host(
+        changes, remote_changes_fname, "--apply-status-changes", config
+    )
+
+
+def export_postprocess_tables():
+    """Return the rows of the post-processing tables, ready for JSON."""
+
+    with Session() as session:  # pylint: disable=not-callable
+        return {
+            table.__tablename__: [
+                {
+                    column.name: (
+                        value.isoformat()
+                        if isinstance(value, datetime)
+                        else value
+                    )
+                    for column in table.__table__.columns
+                    for value in [getattr(row, column.name)]
+                }
+                for row in session.scalars(select(table))
+            ]
+            for table in postprocess_tables
+        }
+
+
+def replace_postprocess_tables(tables):
+    """
+    Replace this machine's post-processing tables with the given rows.
+
+    Run on the host: this review machine owns the tables, so the host's rows
+    are replaced, not merged, in one transaction after saving a timestamped
+    copy of the database.
+
+    Args:
+        tables(dict):    The rows of each table, as
+            `export_postprocess_tables()` returns them.
+    """
+
+    save_copy(
+        db_fname,
+        f"{db_fname}.before-sync-{datetime.now().strftime('%Y%m%d%H%M%S')}",
+    )
+    with Session.begin() as session:  # pylint: disable=no-member
+        for table in reversed(postprocess_tables):
+            session.execute(delete(table))
+        for table in postprocess_tables:
+            times = [
+                column.name
+                for column in table.__table__.columns
+                if column.type.python_type is datetime
+            ]
+            rows = [
+                {
+                    name: (
+                        datetime.fromisoformat(value)
+                        if name in times and value is not None
+                        else value
+                    )
+                    for name, value in row.items()
+                }
+                for row in tables[table.__tablename__]
+            ]
+            if rows:
+                session.execute(insert(table), rows)
+    print(
+        "Post-processing tables replaced: "
+        + ", ".join(
+            f"{len(rows)} rows of {name}" for name, rows in tables.items()
+        )
+        + "."
+    )
+
+
+def push_postprocess_tables(config):
+    """
+    Replace the host's post-processing tables with this machine's.
+
+    Raises:
+        subprocess.CalledProcessError:    If the host failed to replace them;
+            its error is shown, and nothing was changed there.
+    """
+
+    tables = export_postprocess_tables()
+    print(
+        "Post-processing tables "
+        + ("to send" if config.dry_run else "sent")
+        + " to the host: "
+        + ", ".join(
+            f"{len(rows)} rows of {name}" for name, rows in tables.items()
+        )
+        + "."
+    )
+    if not config.dry_run:
+        run_with_data_on_host(
+            tables,
+            remote_tables_fname,
+            "--replace-postprocess-tables",
+            config,
+        )
 
 
 def read_baseline(config):
@@ -643,6 +771,52 @@ def check_postprocess_files(fnames):
             )
 
 
+def record_verdicts(tic_ids, dry_run):
+    """
+    Fill the verdict columns of postprocess_prsa from the files here.
+
+    For each target with a post-processing file here, its row (created if
+    missing) gets the file's ``chain_steps``, ``stop_reason``,
+    ``converged`` and ``git_hash``; the settings columns are left alone.
+
+    Args:
+        tic_ids([int]):    The targets.
+
+        dry_run(bool):    Only count the rows that would change.
+    """
+
+    changed = 0
+    with Session.begin() as session:  # pylint: disable=no-member
+        for tic_id in tic_ids:
+            fname = postprocess.format(tic_id=tic_id)
+            if not path.exists(fname):
+                continue
+            with h5py.File(fname, "r") as results:
+                verdict = {
+                    "chain_steps": int(results.attrs["chain_steps"]),
+                    "stop_reason": str(results.attrs["stop_reason"]),
+                    "converged": bool(results.attrs["converged"]),
+                    "git_hash": str(results.attrs["git_hash"]),
+                }
+            row = session.get(PostprocessSettings, tic_id)
+            if row is not None and all(
+                getattr(row, name) == value for name, value in verdict.items()
+            ):
+                continue
+            changed += 1
+            if dry_run:
+                continue
+            if row is None:
+                row = PostprocessSettings(id=tic_id)
+                session.add(row)
+            for name, value in verdict.items():
+                setattr(row, name, value)
+    print(
+        f"Post-processing verdicts {'to record' if dry_run else 'recorded'}: "
+        f"{changed}."
+    )
+
+
 def download_to_postprocess(statuses, config, status_name="postprocess"):
     """
     Download the samples and post-processing files of the targets to
@@ -678,6 +852,7 @@ def download_to_postprocess(statuses, config, status_name="postprocess"):
     )
     if not config.dry_run:
         check_postprocess_files(fnames)
+    record_verdicts(tic_ids, config.dry_run)
     return samples_status or results_status
 
 
@@ -735,6 +910,7 @@ def sync(config):
                 f"{status_names.get(change['status'])}"
             )
     if config.dry_run:
+        push_postprocess_tables(config)
         return (
             0 if config.no_download else download_to_postprocess(merged, config)
         )
@@ -746,17 +922,25 @@ def sync(config):
         f"{apply_jobs_here(host_state, here_state, config.review_table)}."
     )
     save_baseline(merged, config)
+    # Before the download: a failed download does not hold back settings.
+    push_postprocess_tables(config)
     return 0 if config.no_download else download_to_postprocess(merged, config)
 
 
 def main(config):
-    """Sync, or apply status changes when run on the host."""
+    """Sync, or, when run on the host, apply its part of a sync."""
 
     if config.apply_status_changes:
         with open(
             config.apply_status_changes, encoding="ascii"
         ) as changes_file:
             apply_status_changes(json.load(changes_file), config.review_table)
+        return 0
+    if config.replace_postprocess_tables:
+        with open(
+            config.replace_postprocess_tables, encoding="ascii"
+        ) as tables_file:
+            replace_postprocess_tables(json.load(tables_file))
         return 0
     return sync(config)
 
