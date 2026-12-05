@@ -417,7 +417,9 @@ class TICIdSelectorView(View):
         # One entry per plot directory, with all of the TIC's images there
         # (shown one below the other in the directory's grid area), followed
         # by the TIC's parameter summary there, if any.
-        for dirname, area in self.plot_dirs:
+        # An optional third element of a plot directory is a CSS class for
+        # its images (e.g. fit-width: scaled to the width of their area).
+        for dirname, area, *image_class in self.plot_dirs:
             encoded = []
             for plot_fname in _plot_files(dirname, displayed_ticid):
                 with open(plot_fname, "rb") as plotf:
@@ -429,6 +431,7 @@ class TICIdSelectorView(View):
                         encoded,
                         area,
                         _load_parameter_summary(dirname, displayed_ticid),
+                        image_class[0] if image_class else "",
                     )
                 )
 

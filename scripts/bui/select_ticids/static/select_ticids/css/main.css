@@ -89,6 +89,9 @@ body {
     flex-grow: 1;
     display: grid;
     height: calc(100vh - 100px - 1.2rem);
+    /* Rows beyond the visible height (e.g. the sampling page's corner plot)
+       are reached by scrolling. */
+    overflow-y: auto;
     background-color: #f0f0f0;
     justify-content: start;
 }
@@ -97,6 +100,17 @@ body {
     overflow: scroll;
     padding: 0;
     margin: 0;
+}
+
+/* Images scaled to the width of their area (e.g. the corner plot under the
+   sampling page's first row); the page scrolls down to them. */
+.img-area.fit-width {
+    overflow: visible;
+}
+
+.img-area.fit-width img {
+    width: 100%;
+    height: auto;
 }
 
 .param-summary {

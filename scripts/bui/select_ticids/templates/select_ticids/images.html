@@ -1,5 +1,5 @@
 {% for entry in images %}
-    <div class="img-area" style="grid-area: {{ entry.2 }}">
+    <div class="img-area {{ entry.4 }}" style="grid-area: {{ entry.2 }}">
         {% for encoded in entry.1 %}
         <img src="data:image/png;base64,{{ encoded }}" style="display: block">
         {% endfor %}
