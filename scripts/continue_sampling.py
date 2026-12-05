@@ -2,6 +2,8 @@
 
 """Use templates to make fully funcional slurm files."""
 
+import os
+
 from sqlalchemy import select
 
 from command_line_util import (
@@ -11,6 +13,7 @@ from command_line_util import (
     tic_per_node,
 )
 from new_sampling import (
+    check_seeded_samples,
     copy_seeded_samples,
     get_file_makers,
     get_priority_tics,
@@ -152,18 +155,32 @@ def get_pending_tics(
     return pending
 
 
-def update_job(  # pylint: disable=too-many-arguments,too-many-locals
+def plan_job(
     *,
-    group_id,
-    job_id,
+    job,
     config,
-    make_file,
-    pending,
     SelectTICTable,  # pylint: disable=invalid-name
     db_session,
 ):
-    """Replace TIC IDs from the given job which are no longer to be sampled."""
+    """
+    Return a job's targets and the slots to fill, changing nothing.
 
+    Args:
+        job((int, int)):    The job group and job.
+
+        config:    The command line configuration.
+
+        SelectTICTable:    The review table's class.
+
+        db_session:    The open database session.
+
+    Returns:
+        (list, list):    The job's entries in the review table (None for an
+        empty slot), and the indices of the slots whose target is no longer
+        to be sampled or that are empty.
+    """
+
+    group_id, job_id = job
     job_entries = db_session.scalars(
         select(SelectTICTable).filter_by(job_group=group_id, job_id=job_id)
     ).all()
@@ -181,80 +198,182 @@ def update_job(  # pylint: disable=too-many-arguments,too-many-locals
             f"Got {len(job_entries)} instead of {expected_num_tics} entries for"
             f" job group {group_id}, job {job_id} on {config.hpc}"
         )
-    # The status arguments and other options come from the job group's file
-    # makers (see new_sampling.get_file_makers()).
-    cmd_substitutions = []
-    added_tic_ids = []
-    for entry in job_entries:
-        substitution = {"job_id": job_id, "ticid": getattr(entry, "id", None)}
-        if entry is None or not (
+    return job_entries, [
+        index
+        for index, entry in enumerate(job_entries)
+        if entry is None
+        or not (
             entry.status == config.continue_status
             or entry.status in config.changed_likelihood_statuses
-        ):
+        )
+    ]
+
+
+def write_job(*, plan, job, make_file, pending, write_suffix):
+    """
+    Fill a planned job's slots and write its files under temporary names.
+
+    The targets no longer to be sampled leave the job, and waiting targets
+    take their slots (in the database session, committed later).
+
+    Args:
+        plan((list, list)):    The job's entries and slots to fill (see
+            `plan_job()`).
+
+        job((int, int)):    The job group and job.
+
+        make_file(dict):    The job group's file makers (see
+            `new_sampling.get_file_makers()`; they also provide the status
+            arguments and other options).
+
+        pending(list):    The targets waiting to be sampled, in order; those
+            used are removed.
+
+        write_suffix(str):    Appended to the names of the files written.
+
+    Returns:
+        (list, list):    The files written, as (temporary, final) name pairs,
+        and the TICs added to the job.
+    """
+
+    job_entries, to_fill = plan
+    group_id, job_id = job
+    substitutions = []
+    added_tic_ids = []
+    for index, entry in enumerate(job_entries):
+        if index in to_fill:
             if entry is not None:
                 entry.job_id = None
                 entry.job_group = None
-            replacement = pending.pop(0)
-            replacement.job_group = group_id
-            replacement.job_id = job_id
-            substitution["ticid"] = replacement.id
-            added_tic_ids.append(replacement.id)
-        cmd_substitutions.append(substitution)
-    copy_seeded_samples(added_tic_ids)
-    launcher_cmd = make_file["launcher_cmd"](cmd_substitutions)
-    return make_file["slurm"](
-        [{"job_id": job_id, "launcher_cmd": launcher_cmd}]
+            entry = pending.pop(0)
+            entry.job_group = group_id
+            entry.job_id = job_id
+            added_tic_ids.append(entry.id)
+        substitutions.append({"job_id": job_id, "ticid": entry.id})
+    launcher_cmd = make_file["launcher_cmd"](
+        substitutions, write_suffix=write_suffix
     )
+    slurm_file = make_file["slurm"](
+        [{"job_id": job_id, "launcher_cmd": launcher_cmd}],
+        write_suffix=write_suffix,
+    )
+    return [
+        (launcher_cmd + write_suffix, launcher_cmd),
+        (slurm_file + write_suffix, slurm_file),
+    ], added_tic_ids
 
 
-def update_job_group(config):
-    """Update the job files for the given group as needed."""
+def stage_updates(config, db_session, write_suffix, results):
+    """
+    Plan the group's jobs, change the session and write the job files.
 
-    with Session.begin() as db_session:  # pylint: disable=no-member
-        job_group = db_session.scalar(
-            select(JobGroup).filter_by(id=config.job_group)
+    Args:
+        config:    The command line configuration.
+
+        db_session:    The open database session (committed by the caller).
+
+        write_suffix(str):    Appended to the names of the files written.
+
+        results((list, list)):    The files written, as (temporary, final)
+            name pairs, and the TICs added, appended to as they happen (so
+            the caller can remove the files after a failure).
+
+    Raises:
+        ValueError:    If there are not enough targets waiting to fill the
+            slots, before anything is written.
+    """
+
+    job_group = db_session.scalar(
+        select(JobGroup).filter_by(id=config.job_group)
+    )
+    if config.add_nodes_per_job:
+        job_group.nodes_per_job += config.add_nodes_per_job
+    # This is actually a class
+    # pylint: disable=invalid-name
+    SelectTICTable = get_ticid_select_tables(
+        job_group.select_tic_table, must_exist=True
+    )[0]
+    # pylint: enable=invalid-name
+    config.hpc = job_group.hpc
+    config.nodes_per_job = job_group.nodes_per_job
+    pending_tics = get_pending_tics(config, SelectTICTable, db_session)
+
+    job_ids = range(job_group.num_jobs)
+    if config.add_jobs:
+        job_ids = range(
+            job_group.num_jobs, job_group.num_jobs + config.add_jobs
         )
-        if config.add_nodes_per_job:
-            job_group.nodes_per_job += config.add_nodes_per_job
-        SelectTICTable = get_ticid_select_tables(
-            job_group.select_tic_table, must_exist=True
-        )[0]
-        config.hpc = job_group.hpc
-        config.nodes_per_job = job_group.nodes_per_job
-        make_file = get_file_makers(job_group, config)
-        pending_tics = get_pending_tics(config, SelectTICTable, db_session)
+        job_group.num_jobs += config.add_jobs
+    plans = {
+        job_id: plan_job(
+            job=(job_group.id, job_id),
+            config=config,
+            SelectTICTable=SelectTICTable,
+            db_session=db_session,
+        )
+        for job_id in job_ids
+        if config.job_id is None or job_id == config.job_id
+    }
+    needed = sum(len(to_fill) for _, to_fill in plans.values())
+    if needed > len(pending_tics):
+        raise ValueError(
+            f"{needed} job slot(s) of job group {job_group.id} need a target "
+            f"to sample, but only {len(pending_tics)} are waiting: nothing "
+            "was changed."
+        )
+    check_seeded_samples([entry.id for entry in pending_tics[:needed]])
+    make_file = get_file_makers(job_group, config)
+    for job_id, plan in plans.items():
+        files, added = write_job(
+            plan=plan,
+            job=(job_group.id, job_id),
+            make_file=make_file,
+            pending=pending_tics,
+            write_suffix=write_suffix,
+        )
+        results[0].extend(files)
+        results[1].extend(added)
 
-        job_ids = range(job_group.num_jobs)
-        if config.add_jobs:
-            needed = (
-                config.add_jobs
-                * config.nodes_per_job
-                * tic_per_node[config.hpc]
+
+def update_job_group(config, write_suffix=".new"):
+    """
+    Update the job files for the given group as needed.
+
+    The database and the job files stay consistent: every job is planned
+    first, and if there are not enough targets waiting to fill the slots of
+    the targets no longer to be sampled, or a target to add has no prepared
+    samples file (or already a chain), nothing is changed. Otherwise the job
+    files are written under temporary names, the database changes are
+    committed, and only then are the files renamed into place and the added
+    targets' chains started from their prepared walkers. A failure before the
+    commit removes the temporary files.
+
+    Args:
+        config:    The command line configuration.
+
+        write_suffix(str):    Appended to the job files' names until the
+            database changes are committed.
+    """
+
+    written = []
+    added_tic_ids = []
+    try:
+        with Session.begin() as db_session:  # pylint: disable=no-member
+            stage_updates(
+                config, db_session, write_suffix, (written, added_tic_ids)
             )
-            if len(pending_tics) < needed:
-                # Raised inside the session, so nothing is changed.
-                raise ValueError(
-                    f"Only {len(pending_tics)} TICs are waiting to be sampled, "
-                    f"but {config.add_jobs} new job(s) of "
-                    f"{config.nodes_per_job} nodes on {config.hpc} need "
-                    f"{needed}."
-                )
-            job_ids = range(
-                job_group.num_jobs, job_group.num_jobs + config.add_jobs
-            )
-            job_group.num_jobs += config.add_jobs
-        for job_id in job_ids:
-            if config.job_id is not None and job_id != config.job_id:
-                continue
-            update_job(
-                group_id=job_group.id,
-                job_id=job_id,
-                config=config,
-                make_file=make_file,
-                pending=pending_tics,
-                SelectTICTable=SelectTICTable,
-                db_session=db_session,
-            )
+    except BaseException:
+        for temporary_fname, _ in written:
+            if os.path.exists(temporary_fname):
+                os.remove(temporary_fname)
+        raise
+    for temporary_fname, final_fname in written:
+        os.replace(temporary_fname, final_fname)
+    copy_seeded_samples(added_tic_ids)
+    print(
+        f"Updated {len(written) // 2} job(s); added {len(added_tic_ids)} "
+        "target(s)."
+    )
 
 
 if __name__ == "__main__":

@@ -111,8 +111,21 @@ class FileFromTemplate:
         ) as template_f:
             self._template_text = template_f.read()
 
-    def __call__(self, var_substitution_list):
-        """Create a file adding the given substitutions to the fixed ones."""
+    def __call__(self, var_substitution_list, write_suffix=""):
+        """
+        Create a file adding the given substitutions to the fixed ones.
+
+        Args:
+            var_substitution_list([dict]):    The substitutions of each entry
+                (e.g. each target of a launcher commands file).
+
+            write_suffix(str):    Write to the file's name with this appended
+                (e.g. a temporary name, renamed once everything else
+                succeeded); the name returned has no suffix.
+
+        Returns:
+            str:    The file's name.
+        """
 
         def get_substitutions(var_substitutions):
             """Return the substitutions combining fixed and variable."""
@@ -134,7 +147,7 @@ class FileFromTemplate:
         if not os.path.exists(dest_dir):
             os.makedirs(dest_dir)
 
-        with open(fname, "w", encoding="utf-8") as outf:
+        with open(fname + write_suffix, "w", encoding="utf-8") as outf:
             for var_substitutions in var_substitution_list:
                 substitutions = get_substitutions(var_substitutions)
                 file_contents = self._template_text
@@ -255,15 +268,27 @@ def copy_seeded_samples(tic_ids):
             sampled, and is never replaced.
     """
 
-    copies = [
-        (
-            tic_id,
-            samples_seeded.format(tic_id=tic_id),
-            samples.format(tic_id=tic_id),
-        )
-        for tic_id in tic_ids
-    ]
-    for tic_id, source, destination in copies:
+    check_seeded_samples(tic_ids)
+    for tic_id in tic_ids:
+        destination = samples.format(tic_id=tic_id)
+        os.makedirs(os.path.dirname(destination), exist_ok=True)
+        shutil.copy2(samples_seeded.format(tic_id=tic_id), destination)
+
+
+def check_seeded_samples(tic_ids):
+    """
+    Check that each target's chain can be started (see
+    `copy_seeded_samples()`), without copying anything.
+
+    Raises:
+        FileNotFoundError:    If a target has no prepared samples file.
+
+        FileExistsError:    If a target already has a chain.
+    """
+
+    for tic_id in tic_ids:
+        source = samples_seeded.format(tic_id=tic_id)
+        destination = samples.format(tic_id=tic_id)
         if not os.path.exists(source):
             raise FileNotFoundError(
                 f"No prepared walkers for TIC {tic_id}: {source}"
@@ -272,9 +297,6 @@ def copy_seeded_samples(tic_ids):
             raise FileExistsError(
                 f"TIC {tic_id} already has a chain: {destination}"
             )
-    for _, source, destination in copies:
-        os.makedirs(os.path.dirname(destination), exist_ok=True)
-        shutil.copy2(source, destination)
 
 
 def create_job(  # pylint: disable=too-many-arguments, too-many-positional-arguments
