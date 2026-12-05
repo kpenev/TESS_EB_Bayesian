@@ -27,6 +27,19 @@ quantity_labels = {
     "esinw": r"$e\sin\omega$",
     "log_prob": r"$\ln p$",
 }
+# The same in plain text, for the review page's tables.
+quantity_names = {
+    "mtotal": "M1+M2",
+    "mratio": "M2/M1",
+    "age_gyr": "Age",
+    "meh": "[M/H]",
+    "per": "P_orb",
+    "primary_impact_param": "b",
+    "eclipse_time": "T0",
+    "ecosw": "e cos w",
+    "esinw": "e sin w",
+    "log_prob": "ln p",
+}
 # The quantities of the error budget other than the log-probability, as
 # expressions of the sampling parameters (for the corner plot of the groups).
 quantity_expressions = {
@@ -315,4 +328,53 @@ def get_parameter_summary(results):
             name: {"best": best, "quantiles": quantiles}
             for name, (best, quantiles) in parameters["values"].items()
         },
+        "errors": get_error_table(results),
+    }
+
+
+def get_error_table(results, default_limit=0.01):
+    """
+    Return each quantile's error by what extending would reduce it.
+
+    Per quantile, from the most to the least expensive to extend: the error
+    with unlimited draws and local-chain steps (only more main-chain sampling
+    reduces it), with unlimited draws but the current local chains, and the
+    current error (the verdict). Each is at least the one before it; one above
+    the limit says that cheaper extensions cannot meet it.
+
+    Args:
+        results(dict):    See `postprocess_results.read_results()`.
+
+        default_limit(float):    The limit for files that do not record the
+            one they used.
+
+    Returns:
+        dict:    ``limit``, and ``rows``: per quantity its plain name and,
+        per level, the level and the three errors (``main``, ``local``,
+        ``draws``).
+    """
+
+    sums = {}
+    for quantity, level, _, _, _, local, fixed, *_ in results["quantile_parts"]:
+        main_sum, local_sum = sums.get((quantity, level), (0.0, 0.0))
+        sums[quantity, level] = (main_sum + fixed, local_sum + fixed + local)
+    rows = {}
+    for quantity, level, _, error, *_ in results["quantiles"]:
+        main_sum, local_sum = sums[quantity, level]
+        rows.setdefault(quantity, []).append(
+            {
+                "level": float(level),
+                "main": float(numpy.sqrt(main_sum)),
+                "local": float(numpy.sqrt(local_sum)),
+                "draws": float(error),
+            }
+        )
+    return {
+        "limit": float(
+            results["provenance"].get("convergence_max_error", default_limit)
+        ),
+        "rows": [
+            {"name": quantity_names.get(quantity, quantity), "levels": levels}
+            for quantity, levels in rows.items()
+        ],
     }

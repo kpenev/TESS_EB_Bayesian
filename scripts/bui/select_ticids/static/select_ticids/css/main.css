@@ -139,6 +139,12 @@ body {
     text-align: right;
 }
 
+/* An error above the limit (the error table under the parameter table). */
+.param-summary td.fails {
+    color: red;
+    font-weight: bold;
+}
+
 .param-summary tr:hover {
     background-color: #e0e0ff;
 }
