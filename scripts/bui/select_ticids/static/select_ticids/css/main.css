@@ -139,9 +139,15 @@ body {
     text-align: right;
 }
 
-/* An error above the limit (the error table under the parameter table). */
+/* An error above / within the limit (the error table under the parameter
+   table). */
 .param-summary td.fails {
     color: red;
+    font-weight: bold;
+}
+
+.param-summary td.passes {
+    color: green;
     font-weight: bold;
 }
 

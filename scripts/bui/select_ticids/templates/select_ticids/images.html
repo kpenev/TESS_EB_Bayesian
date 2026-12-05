@@ -43,7 +43,8 @@
         <table class="param-summary">
             <caption>
                 Error of the combined CDF at each quantile, by what extending
-                reduces it (limit {{ entry.3.errors.limit }}; red: above it)
+                reduces it (limit {{ entry.3.errors.limit }}; red: above it,
+                green: within it)
             </caption>
             <tr>
                 <th>Quantity</th>
@@ -59,9 +60,9 @@
                 <td rowspan="{{ quantity.levels|length }}">{{ quantity.name }}</td>
                 {% endif %}
                 <td>{{ level.level }}</td>
-                <td class="value{% if level.main > entry.3.errors.limit %} fails{% endif %}">{{ level.main|floatformat:4 }}</td>
-                <td class="value{% if level.local > entry.3.errors.limit %} fails{% endif %}">{{ level.local|floatformat:4 }}</td>
-                <td class="value{% if level.draws > entry.3.errors.limit %} fails{% endif %}">{{ level.draws|floatformat:4 }}</td>
+                <td class="value {% if level.main > entry.3.errors.limit %}fails{% else %}passes{% endif %}">{{ level.main|floatformat:4 }}</td>
+                <td class="value {% if level.local > entry.3.errors.limit %}fails{% else %}passes{% endif %}">{{ level.local|floatformat:4 }}</td>
+                <td class="value {% if level.draws > entry.3.errors.limit %}fails{% else %}passes{% endif %}">{{ level.draws|floatformat:4 }}</td>
             </tr>
             {% endfor %}
             {% endfor %}
