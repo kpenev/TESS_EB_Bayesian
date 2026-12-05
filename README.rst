@@ -123,9 +123,9 @@ repository's ``scripts/`` directory unless stated otherwise.
    panels in the background (log in ``results/logs/``). Juno must have
    pulled the current code, since the sync runs ``sync_jobs.py`` there. The
    first sync ever needs ``--no-baseline``. Status-6 targets assigned to a
-   sampling job in Juno's queue (running or pending) are not downloaded:
-   their chains may still be written, so they come at the first sync after
-   that job has left the queue or released them.
+   running sampling job are not downloaded: their chains may still be
+   written, so they come at the first sync after that job's run ends. (A
+   pending job cannot write them: it refuses targets already at status 6.)
 
 6. **Post-process (status 6).** On Juno (for now; eventually the preparation
    machine), write the job and submit the SLURM file it prints::

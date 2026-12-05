@@ -211,7 +211,7 @@ def download_to_postprocess(
     tic_ids = [tic_id for tic_id in waiting if tic_id not in held_back]
     print(
         f"Targets to {target_status}: {len(waiting)}, of which "
-        f"{len(waiting) - len(tic_ids)} are held back (in a queued sampling "
+        f"{len(waiting) - len(tic_ids)} are held back (in a running sampling "
         "job)."
     )
     samples_status, _, missing = download_files(

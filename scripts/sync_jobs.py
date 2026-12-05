@@ -673,10 +673,13 @@ def get_held_back(host_state, config):
     """
     Return the targets whose chains may still be written on the host.
 
-    These are the targets the host assigns to a sampling job in its queue,
-    running or pending (TEC-157 comment of 2026-12-05): a run moves its
-    target to postprocess early on, and a download can last long enough for
-    a pending job to start. Sampling jobs are named
+    These are the targets the host assigns to a running sampling job
+    (TEC-157 comments of 2026-12-05): a run moves its target to postprocess
+    early on and may keep writing its chain. A job that is still pending
+    when the sync chooses what to download cannot write the chain of a
+    target already at postprocess: its first attempt expects the job file's
+    status and is refused, and the retry loop switches to postprocess only
+    after a flip by its own run. Sampling jobs are named
     ``TESS_EBs_<group>_<group>-<job>`` (see
     slurm/<hpc>/launcher_template.slurm).
 
@@ -691,17 +694,19 @@ def get_held_back(host_state, config):
     """
 
     sampling_name = re.compile(r"TESS_EBs_(\d+)_(\d+)-(\d+)$")
-    queued = set()
-    for job_name in run_on_host(config, 'squeue -h -u "$USER" -o "%j"').split():
+    running = set()
+    for job_name in run_on_host(
+        config, 'squeue -h -u "$USER" -t RUNNING -o "%j"'
+    ).split():
         parsed = sampling_name.match(job_name)
         if parsed and parsed[1] == parsed[2]:
-            queued.add((int(parsed[1]), int(parsed[3])))
+            running.add((int(parsed[1]), int(parsed[3])))
     held_back = {
-        tic_id for tic_id, job in host_state["jobs"].items() if job in queued
+        tic_id for tic_id, job in host_state["jobs"].items() if job in running
     }
     print(
-        f"Sampling jobs queued on the host: {len(queued)}; their targets are "
-        "not downloaded now."
+        f"Sampling jobs running on the host: {len(running)}; their targets "
+        "are not downloaded now."
     )
     return held_back
 
@@ -710,7 +715,7 @@ def download_and_render(statuses, host_state, config):
     """
     Download the files of the targets to post-process and render panels.
 
-    Targets assigned to a sampling job in the host's queue are not
+    Targets assigned to a running sampling job on the host are not
     downloaded now (see `get_held_back()`).
 
     Args:
