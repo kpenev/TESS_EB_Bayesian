@@ -30,6 +30,7 @@ from hacked_emcee_hdf5_backend import HDFBackend
 from mcmc_sampling import get_isochrone_interpolation
 from postprocess_results import read_results
 import paths
+from release_check import check_quantiles, write_check
 from sample_params import SampleParams, param_units, param_descriptions
 
 
@@ -57,6 +58,12 @@ def parse_command_line(args=None):
         "--release-fname-pattern",
         default=paths.release,
         help="The filename pattern to create for each TIC ID.",
+    )
+    parser.add_argument(
+        "--check-fname-pattern",
+        default=paths.release_check,
+        help="The filename pattern of the check of each release against its "
+        "post-processing (a PDF, not part of the release).",
     )
     parser.add_argument(
         "--release-samples",
@@ -368,24 +375,73 @@ def create_release(tic_id, config):
     samples_fname = config.samples_fname_pattern.format(tic_id=tic_id)
     postprocess_fname = config.postprocess_fname_pattern.format(tic_id=tic_id)
     results, main_chain = read_target(samples_fname, postprocess_fname)
+    region_samples = {
+        region: get_region_samples(
+            region, attributes, main_chain, postprocess_fname
+        )
+        for region, attributes in results["regions"].items()
+    }
     groups = get_groups(results["regions"], config.release_samples)
+    released, summaries, header = draw_release(tic_id, groups, region_samples)
+    check_release(
+        (tic_id, config.check_fname_pattern.format(tic_id=tic_id)),
+        results,
+        region_samples,
+        released,
+    )
+    samples = QTable(
+        rows=released["blobs"],
+        names=SampleParams._fields,
+        units=param_units,
+        descriptions=param_descriptions,
+    )
+    samples.add_column(
+        released["log_prob"] * u.dimensionless_unscaled, name="log_prob"
+    )
+    samples.add_column(released["group"], name="group")
+    write_release(
+        config.release_fname_pattern.format(tic_id=tic_id),
+        samples,
+        summaries,
+        [
+            (
+                "ISOINTRP",
+                get_isochrone_interpolation(samples_fname),
+                "isochrone interpolation (linear or pchip)",
+            )
+        ]
+        + header,
+    )
+    return groups
+
+
+def draw_release(tic_id, groups, region_samples):
+    """
+    Draw each group's released samples.
+
+    Args:
+        tic_id(int):    The target (for error messages).
+
+        groups([dict]):    The groups (see `get_groups()`).
+
+        region_samples(dict):    Each region's samples after its start (see
+            `get_region_samples()`).
+
+    Returns:
+        (dict, [dict], [tuple]):    The released ``blobs``, ``log_prob`` and
+        ``group`` of each sample; the rows of the GROUPS extension (see
+        `get_group_summary()`); and the header keywords of the groups (see
+        `write_release()`).
+
+    Raises:
+        RuntimeError:    If a group has fewer samples than its share.
+    """
+
     released = {"blobs": [], "log_prob": [], "group": []}
     summaries = []
-    header = [
-        (
-            "ISOINTRP",
-            get_isochrone_interpolation(samples_fname),
-            "isochrone interpolation (linear or pchip)",
-        ),
-        ("NGROUPS", len(groups), "number of groups (separate solutions)"),
-    ]
+    header = [("NGROUPS", len(groups), "number of groups (separate solutions)")]
     for group in groups:
-        blobs, log_prob = get_region_samples(
-            group["region"],
-            results["regions"][group["region"]],
-            main_chain,
-            postprocess_fname,
-        )
+        blobs, log_prob = region_samples[group["region"]]
         if group["count"] > blobs.shape[0]:
             raise RuntimeError(
                 f"TIC {tic_id}: group {group['group']} (region "
@@ -395,7 +451,9 @@ def create_release(tic_id, config):
         drawn = draw_evenly(group["count"], blobs, log_prob)
         released["blobs"].append(drawn[0])
         released["log_prob"].append(drawn[1])
-        released["group"].append(numpy.full(group["count"], group["group"]))
+        released["group"].append(
+            numpy.full(group["count"], group["group"], dtype=numpy.int16)
+        )
         summaries.append(get_group_summary(group["group"], blobs, log_prob))
         header.extend(
             [
@@ -416,26 +474,75 @@ def create_release(tic_id, config):
                 ),
             ]
         )
-    samples = QTable(
-        rows=numpy.concatenate(released["blobs"]),
-        names=SampleParams._fields,
-        units=param_units,
-        descriptions=param_descriptions,
-    )
-    samples.add_column(
-        numpy.concatenate(released["log_prob"]) * u.dimensionless_unscaled,
-        name="log_prob",
-    )
-    samples.add_column(
-        numpy.concatenate(released["group"]).astype(numpy.int16), name="group"
-    )
-    write_release(
-        config.release_fname_pattern.format(tic_id=tic_id),
-        samples,
+    return (
+        {name: numpy.concatenate(values) for name, values in released.items()},
         summaries,
         header,
     )
-    return groups
+
+
+def check_release(target, results, region_samples, released):
+    """
+    Write the release's check, and refuse the release if it has a bug.
+
+    See `release_check`: the check file is written in any case; the release
+    is refused if at any reviewed quantile it is further from its reference
+    than its sampling noise allows.
+
+    Args:
+        target((int, str)):    The TIC ID and the check file to create.
+
+        results(dict):    The post-processing results (see
+            `postprocess_results.read_results()`).
+
+        region_samples(dict):    Each region's samples after its start (see
+            `get_region_samples()`).
+
+        released(dict):    The released samples (see `draw_release()`).
+
+    Raises:
+        RuntimeError:    If a deviation exceeds its limit.
+    """
+
+    tic_id, check_fname = target
+    reference = (
+        region_samples,
+        {
+            region: attributes["weight"]
+            for region, attributes in results["regions"].items()
+        },
+    )
+    deviations = check_quantiles(
+        results["quantiles"],
+        reference,
+        (released["blobs"], released["log_prob"]),
+    )
+    write_check(
+        check_fname,
+        f"TIC {tic_id}: release vs post-processing",
+        (
+            *reference,
+            # Files from before the review settings were recorded were all
+            # post-processed with the limit 0.01.
+            float(results["provenance"].get("convergence_max_error", 0.01)),
+        ),
+        released["blobs"],
+        deviations,
+    )
+    failed = [row for row in deviations if abs(row[3]) > row[4]]
+    for quantity, level, from_level, from_reference, limit in deviations:
+        print(
+            f"TIC {tic_id} {quantity} {level:g} quantile: release "
+            f"{from_level:+.4f} from the level, {from_reference:+.4f} from "
+            f"the reference (limit {limit:.4f})"
+            + (": TOO FAR" if abs(from_reference) > limit else "")
+        )
+    if failed:
+        raise RuntimeError(
+            f"TIC {tic_id}: the release is further from its reference than "
+            f"its sampling noise allows at {len(failed)} reviewed "
+            f"quantiles; see {check_fname!r}."
+        )
 
 
 def main(config):
