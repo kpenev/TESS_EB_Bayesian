@@ -180,9 +180,14 @@ repository's ``scripts/`` directory unless stated otherwise.
    uncertainties are in the SAMPLES header. Each region's samples start at
    its latest start in the error budget. A target is refused if its
    post-processing is for another chain length or did not finish cleanly.
-   *Planned (TEC-156):* taking the status-8 targets from the database,
-   recording each group's region in ``data/region_weights.tsv``, setting
-   the status to 9, and a check plot of each release.
+   Each release is checked against the samples it was drawn from
+   (``results/release_checks/tess<TIC>.pdf``, not public): its CDF of each
+   parameter, and its fraction of samples below each reviewed quantile
+   minus the level, against the convergence limit. The release is refused if
+   it is further from those samples at a reviewed quantile than its own
+   sampling noise allows. *Planned (TEC-156):* taking the status-8 targets
+   from the database, recording each group's region in
+   ``data/region_weights.tsv`` and setting the status to 9.
 
 TODO:
 If the system you're running on can't compile batman due to not having OpenMP, clone the batman repository and edit setup.py->compiler_has_openmp() to return false. pip3 install . in
