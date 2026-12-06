@@ -164,6 +164,11 @@ def record_verdicts(tic_ids, dry_run):
             if not path.exists(fname):
                 continue
             with h5py.File(fname, "r") as results:
+                if "stop_reason" not in results.attrs:
+                    # Still being post-processed here (results are written
+                    # last): its verdict comes at a later sync.
+                    print(f"   no results yet in {path.basename(fname)}")
+                    continue
                 verdict = {
                     "chain_steps": int(results.attrs["chain_steps"]),
                     "stop_reason": str(results.attrs["stop_reason"]),
