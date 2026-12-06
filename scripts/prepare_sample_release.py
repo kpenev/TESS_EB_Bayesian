@@ -1,27 +1,39 @@
 #!/usr/bin/env python3
-"""Prepare FITS files of samples for public release."""
+"""
+Write the public release file of post-processed targets (TEC-156).
 
-import os
+The release holds equally weighted samples of the combined posterior: each
+group (a region of the post-processing) contributes samples in proportion to
+its weight, drawn evenly spaced from its samples after their discard (the
+main chain's for a large region, its confined local chain's for a small one).
+The header gives each group's weight and its uncertainties; the GROUPS
+extension gives, per group, each parameter's median, percentiles at -1 and +1
+sigma of a normal distribution and value at the group's maximum posterior.
+Groups are numbered from 1 in decreasing weight; groups whose share rounds to
+no sample are left out and the weights of the rest renormalized (TEC-156
+comment of 2026-12-05).
+"""
+
+import pickle
+from glob import glob
+from os import path
 
 import numpy
-from matplotlib import pyplot
-from matplotlib.backends.backend_pdf import PdfPages
-from general_purpose_python_modules.emcee_quantile_convergence import (
-    find_emcee_quantiles,
-)
-from general_purpose_python_modules import ensure_directory
-import pandas
-from astropy.table import QTable
 from astropy import units as u
+from astropy.io import fits
+from astropy.table import QTable
+from general_purpose_python_modules import ensure_directory
+from scipy.stats import norm
 
 from command_line_util import create_parser
-import paths
-from visualize import get_plot_data
+from hacked_emcee_hdf5_backend import HDFBackend
 from mcmc_sampling import get_isochrone_interpolation
+from postprocess_results import read_results
+import paths
 from sample_params import SampleParams, param_units, param_descriptions
 
 
-def parse_command_line():
+def parse_command_line(args=None):
     """Return the command line configuration."""
 
     parser = create_parser()
@@ -29,7 +41,7 @@ def parse_command_line():
         "tic_id_list",
         nargs="+",
         type=int,
-        help="The TIC IDs for which to prepare a relaese of the samples.",
+        help="The TIC IDs for which to prepare a release of the samples.",
     )
     parser.add_argument(
         "--samples-fname-pattern",
@@ -37,289 +49,413 @@ def parse_command_line():
         help="The filename pattern where samples were saved.",
     )
     parser.add_argument(
+        "--postprocess-fname-pattern",
+        default=paths.postprocess,
+        help="The filename pattern of the post-processing results.",
+    )
+    parser.add_argument(
         "--release-fname-pattern",
         default=paths.release,
         help="The filename pattern to create for each TIC ID.",
     )
     parser.add_argument(
-        "--burnin-tolerance",
-        type=float,
-        default=1e-3,
-        help="Tolerance for the Raftery-Lewis burn-in estimate.",
-    )
-    parser.add_argument(
-        "--diagnostic-quantiles",
-        type=float,
-        nargs="+",
-        default=[0.1, 0.5, 0.9],
-        help="The quantiles at which to use for the Raftery-Lewis diagnostic to"
-        " determine convergence.",
-    )
-    parser.add_argument(
-        "--diagnostic-params",
-        nargs="+",
-        default=[
-            "mtotal",
-            "mratio",
-            "age_gyr",
-            "meh",
-            "per",
-            "ecc",
-            "w",
-            "primary_impact_param",
-            "eclipse_time",
-        ],
-        help="The quantiles at which to use for the Raftery-Lewis diagnostic to"
-        " determine convergence.",
-    )
-
-    parser.add_argument(
-        "--release-num-step-range",
+        "--release-samples",
         type=int,
-        nargs=2,
-        default=(512, 1024),
-        help="The minimum and maximum allowed number of steps to include in the"
-        " release. Note that for each step there will be many walkers. If more "
-        "than maximum steps are left after burn-in thinning is applied. If less"
-        " than minimum, no release is generated.",
+        default=100000,
+        help="The number of samples in each release file.",
     )
-    return parser.parse_args()
+    parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Replace existing release files instead of skipping them.",
+    )
+    return parser.parse_args(args)
 
 
-def get_burnin(plot_data, num_steps, num_walkers, config):
-    """Return the burn-in to use for the TIC ID currently set in config."""
+def check_no_unsaved_steps(postprocess_fname):
+    """
+    Refuse post-processing whose local chains have steps not in its file.
 
-    if not hasattr(get_burnin, "burnin"):
-        if os.path.exists("release_burnin.txt"):
-            get_burnin.burnin = pandas.read_csv(
-                "release_burnin.txt", sep=r"\s+", header=0, index_col="TIC"
-            )
-        else:
-            get_burnin.burnin = pandas.DataFrame(
-                data={"TIC": [], "burn-in": []}, dtype=int
-            ).set_index("TIC")
-    try:
-        return int(get_burnin.burnin.loc[config.tic_id].iloc[0])
-    except KeyError:
-        print(f"No cached burnin found for TIC {config.tic_id}, estimating...")
-        burnin = 0
-        for column in config.diagnostic_params:
-            for cdf_value in config.diagnostic_quantiles:
-                burnin = max(
-                    burnin,
-                    find_emcee_quantiles(
-                        plot_data[column].values.reshape(
-                            num_steps, num_walkers
-                        ),
-                        cdf_value,
-                        config.burnin_tolerance,
-                        0,
-                        max(1, num_steps // 10),
-                    )[1],
-                )
-        get_burnin.burnin.loc[config.tic_id] = burnin
-        get_burnin.burnin.to_csv("release_burnin.txt", sep=" ", mode="w")
-        return burnin
-
-
-def setup_diagnostic_figure(config):
-    """Create a figure with one axes per diagnostic parameter.
+    Each local chain buffers its steps in an unsaved-steps file next to the
+    post-processing file, and saves them at the end of its run (see
+    `local_chain.run_local_chain()`), leaving the buffer with only the
+    iteration it starts at. Steps still in a buffer mean the run did not
+    finish cleanly; the release reads only the file.
 
     Args:
-        config:     Parsed command-line config providing
-            ``diagnostic_params``.
+        postprocess_fname(str):    The post-processing file.
+
+    Raises:
+        RuntimeError:    If a buffer holds steps.
+    """
+
+    for buffer_fname in glob(
+        f"{path.splitext(postprocess_fname)[0]}*.unsaved_steps"
+    ):
+        records = 0
+        with open(buffer_fname, "rb") as buffer_file:
+            while True:
+                try:
+                    pickle.load(buffer_file)
+                except EOFError:
+                    break
+                records += 1
+        if records > 1:
+            raise RuntimeError(
+                f"{buffer_fname} holds {records - 1} steps not saved to "
+                f"{postprocess_fname}: the post-processing did not finish "
+                "cleanly; post-process again."
+            )
+
+
+def get_groups(regions, num_samples):
+    """
+    Return the groups of the release: the regions with released samples.
+
+    Args:
+        regions(dict):    The post-processing regions (see
+            `postprocess_results.read_results()`).
+
+        num_samples(int):    The number of samples to release.
 
     Returns:
-        tuple:  ``(fig, axes)`` where ``axes`` is a flat numpy array of
-            ``Axes`` objects, one per diagnostic parameter (extra axes are
-            hidden).
+        [dict]:    In decreasing weight, for each region whose share rounds
+        to at least one sample (largest remainder, so the counts add up to
+        ``num_samples``): its number in the release (``group``, from 1),
+        ``region`` (internal number), ``count``, ``weight`` (renormalized
+        over these groups) and its uncertainties ``weight_lower`` and
+        ``weight_upper``.
     """
 
-    params = config.diagnostic_params
-    ncols = min(3, len(params))
-    nrows = (len(params) + ncols - 1) // ncols
-
-    fig, axes = pyplot.subplots(nrows, ncols, figsize=(5 * ncols, 4 * nrows))
-    axes = numpy.atleast_1d(axes).flatten()
-
-    for ax in axes[len(params) :]:
-        ax.set_visible(False)
-
-    fig.suptitle(f"TIC {config.tic_id}")
-    return fig, axes
-
-
-def plot_release_cdf(orig_data, release_data, config, pdf, max_points=1000):
-    """
-    Plot cumulative distributions comparing all post-burnin samples to release.
-
-    For each parameter in ``config.diagnostic_params`` a panel is drawn with two
-    CDFs: one from the full chain (``orig_data``) and one from the thinned
-    release data.
-
-    Args:
-        orig_data:      DataFrame of post-burnin samples from the full chain.
-
-        release_data:   ``QTable`` of the thinned release samples.
-
-        config:         Parsed command-line config providing
-            ``diagnostic_params`` and ``tic_id``.
-
-        pdf:            ``PdfPages`` object to save the figure to.
-    """
-
-    fig, axes = setup_diagnostic_figure(config)
-
-    for ax, param in zip(axes, config.diagnostic_params):
-        full_vals = numpy.sort(orig_data[param].values)
-        release_vals = numpy.sort(numpy.array(release_data[param]))
-
-        full_cdf = numpy.arange(1, len(full_vals) + 1) / len(full_vals)
-        release_cdf = numpy.arange(1, len(release_vals) + 1) / len(release_vals)
-
-        if full_vals.size > max_points:
-            full_thin = full_vals.size // max_points
-            full_vals = full_vals[::full_thin]
-            full_cdf = full_cdf[::full_thin]
-
-        ax.plot(full_vals, full_cdf, label="full chain")
-        ax.plot(release_vals, release_cdf, label="release", linestyle="--")
-        ax.set_xlabel(param)
-        ax.set_ylabel("CDF")
-        ax.legend(fontsize="small")
-
-    fig.tight_layout()
-    pdf.savefig(fig)
-    pyplot.close(fig)
-
-
-def plot_release_quantile_diff(orig_data, release_data, config, pdf):
-    """
-    Plot the difference between release and expected quantile fractions.
-
-    For each parameter in ``config.diagnostic_params``, computes 99 equally
-    spaced quantiles (1%, 2%, ..., 99%) from ``orig_data``, then measures the
-    actual fraction of ``release_data`` points below each quantile value and
-    plots the difference (actual fraction - expected fraction) vs the expected
-    percent.
-
-    Args:
-        orig_data:      DataFrame of post-burnin samples from the full chain.
-
-        release_data:   ``QTable`` of the thinned release samples.
-
-        config:         Parsed command-line config providing
-            ``diagnostic_params`` and ``tic_id``.
-
-        pdf:            ``PdfPages`` object to save the figure to.
-    """
-
-    percentiles = numpy.arange(1, 100)
-
-    fig, axes = setup_diagnostic_figure(config)
-
-    for ax, param in zip(axes, config.diagnostic_params):
-        quantile_vals = numpy.percentile(orig_data[param].values, percentiles)
-        release_vals = numpy.array(release_data[param])
-        release_fractions = (
-            numpy.searchsorted(numpy.sort(release_vals), quantile_vals)
-            / len(release_vals)
-            * 100.0
-        )
-
-        ax.plot(percentiles, release_fractions - percentiles)
-        ax.axhline(0, color="k", linewidth=0.5)
-        ax.set_xlabel("expected percentile")
-        ax.set_ylabel("release - expected [pp]")
-        ax.set_title(param, fontsize="medium")
-
-    fig.tight_layout()
-    pdf.savefig(fig)
-    pyplot.close(fig)
-
-
-def create_release(config):
-    """Create the release of a single TIC ID."""
-
-    plot_data, blobs, log_prob, _, backend = get_plot_data(config, None)
-    num_steps = log_prob.shape[0]
-    num_walkers = backend.shape[0]
-
-    burnin = get_burnin(plot_data, num_steps, num_walkers, config)
-    print(
-        f"Burn-in for {config.tic_id}: {burnin!r} out of {num_steps!r} steps, "
-        "deciding thinning to release between "
-        f"{config.release_num_step_range[0]!r} and "
-        f"{config.release_num_step_range[1]!r} steps."
+    ordered = sorted(
+        regions.items(), key=lambda item: item[1]["weight"], reverse=True
     )
-    if (num_steps - burnin) < config.release_num_step_range[0]:
-        raise ValueError(
-            f"Insufficient number of MCMC steps ({num_steps - burnin}) after "
-            f"burnin ({burnin}) to release the minimum required "
-            f"{config.release_num_step_range[0]} steps!"
-        )
+    weights = numpy.array([attributes["weight"] for _, attributes in ordered])
+    shares = weights / weights.sum() * num_samples
+    counts = numpy.floor(shares).astype(int)
+    counts[numpy.argsort(counts - shares)[: num_samples - counts.sum()]] += 1
+    kept = [
+        (region, attributes, int(count))
+        for (region, attributes), count in zip(ordered, counts)
+        if count > 0
+    ]
+    total = sum(attributes["weight"] for _, attributes, _ in kept)
+    return [
+        {
+            "group": number,
+            "region": region,
+            "count": count,
+            "weight": attributes["weight"] / total,
+            "weight_lower": attributes["weight"]
+            / total
+            * (1.0 - numpy.exp(-attributes["log_weight_error_lower"])),
+            "weight_upper": attributes["weight"]
+            / total
+            * (numpy.exp(attributes["log_weight_error_upper"]) - 1.0),
+        }
+        for number, (region, attributes, count) in enumerate(kept, start=1)
+    ]
 
-    if (num_steps - burnin) < config.release_num_step_range[1]:
-        thin = 1
-        release_num_steps = num_steps - burnin
-    else:
-        release_num_steps = config.release_num_step_range[1]
-        thin = (num_steps - burnin) // config.release_num_step_range[1]
-        burnin = num_steps - thin * (release_num_steps - 1) - 1
-    release_data = QTable(
-        rows=blobs[burnin::thin, :, :].reshape(
-            release_num_steps * num_walkers, backend.shape[1]
+
+def get_extra_discards(region_error_parts):
+    """
+    Return the most steps any quantile skipped beyond each region's discard.
+
+    The error budget starts a quantile's samples of a region later than the
+    region's discard if the quantile only settles later. The release needs
+    one set of samples for all quantities, so it starts each region at its
+    latest start (TEC-156 comment of 2026-12-05).
+
+    Args:
+        region_error_parts([tuple]):    The ``quantile_parts`` rows of the
+            results (see `postprocess_results.read_results()`): the region
+            third, the extra discard last, in the steps of the region's
+            chain.
+
+    Returns:
+        dict:    The largest extra discard of each region.
+    """
+
+    extra_discards = {}
+    for row in region_error_parts:
+        extra_discards[row[2]] = max(extra_discards.get(row[2], 0), row[-1])
+    return extra_discards
+
+
+def get_region_samples(region, attributes, main_chain, postprocess_fname):
+    """
+    Return a region's samples after its discard and extra discard.
+
+    Args:
+        region(int):    The region.
+
+        attributes(dict):    Its attributes (see
+            `postprocess_results.read_results()`), with ``extra_discard``:
+            the steps of the region's chain to skip after its discard (see
+            `read_target()`).
+
+        main_chain((array, array, array, int)):    The main chain's blobs and
+            log-probabilities after the burn-in (thinned), the region of each
+            of those positions, and the thinning.
+
+        postprocess_fname(str):    The post-processing file, which holds the
+            local chains.
+
+    Returns:
+        (array, array):    The blobs, shape (samples, parameters), and the
+        log-probabilities of the samples, in the order of the chain's steps.
+    """
+
+    if "local_chain" in attributes:
+        discard = int(attributes["local_chain_attrs"]["discard"])
+        discard += int(attributes["extra_discard"])
+        local_chain = HDFBackend(
+            postprocess_fname, name=attributes["local_chain"], read_only=True
+        )
+        blobs = local_chain.get_blobs(discard=discard)
+        return (
+            blobs.reshape(-1, blobs.shape[-1]),
+            local_chain.get_log_prob(discard=discard).ravel(),
+        )
+    blobs, log_prob, labels, thin = main_chain
+    # Both discards are in steps after the burn-in, multiples of the thinning.
+    start = (
+        int(attributes["discard"]) + int(attributes["extra_discard"])
+    ) // thin
+    in_region = labels[start:] == region
+    return blobs[start:][in_region], log_prob[start:][in_region]
+
+
+def draw_evenly(count, *samples):
+    """
+    Return ``count`` samples evenly spaced through the given samples.
+
+    Args:
+        count(int):    The number of samples to draw.
+
+        samples(array):    The samples to draw from (all along the first
+            axis, which has the same length in each).
+
+    Returns:
+        [array]:    The samples drawn from each of ``samples``.
+    """
+
+    chosen = numpy.round(
+        numpy.linspace(0, samples[0].shape[0] - 1, count)
+    ).astype(int)
+    return [values[chosen] for values in samples]
+
+
+def get_group_summary(group, blobs, log_prob):
+    """
+    Return a group's row of the GROUPS extension.
+
+    Args:
+        group(int):    The group's number in the release.
+
+        blobs(array):    All its samples after the discard, shape (samples,
+            parameters).
+
+        log_prob(array):    Their log-probabilities.
+
+    Returns:
+        dict:    ``group``, and for each parameter its median, the
+        percentiles at -1 and +1 sigma of a normal distribution (15.87 and
+        84.13) and its value at the highest log-probability (``_median``,
+        ``_minus_1sigma``, ``_plus_1sigma`` and ``_max_posterior`` after its
+        name).
+    """
+
+    row = {"group": group}
+    percentiles = numpy.percentile(
+        blobs, 100.0 * norm.cdf([0.0, -1.0, 1.0]), axis=0
+    )
+    best = blobs[numpy.argmax(log_prob)]
+    for index, name in enumerate(SampleParams._fields):
+        for suffix, value in zip(
+            ("median", "minus_1sigma", "plus_1sigma", "max_posterior"),
+            (*percentiles[:, index], best[index]),
+        ):
+            row[f"{name}_{suffix}"] = value * param_units[name]
+    return row
+
+
+def write_release(fname, samples, summaries, header):
+    """
+    Write a release file.
+
+    Args:
+        fname(str):    The file to create.
+
+        samples(QTable):    The released samples (the SAMPLES extension).
+
+        summaries([dict]):    The rows of the GROUPS extension.
+
+        header([(str, object, str)]):    Keywords added to the SAMPLES
+            header: name, value and comment.
+    """
+
+    samples_hdu = fits.table_to_hdu(samples)
+    samples_hdu.name = "SAMPLES"
+    for card in header:
+        samples_hdu.header[card[0]] = card[1:]
+    groups_hdu = fits.table_to_hdu(QTable(rows=summaries))
+    groups_hdu.name = "GROUPS"
+    ensure_directory(fname)
+    fits.HDUList([fits.PrimaryHDU(), samples_hdu, groups_hdu]).writeto(
+        fname, overwrite=True
+    )
+
+
+def read_target(samples_fname, postprocess_fname):
+    """
+    Return a target's post-processing results and the main chain they label.
+
+    Args:
+        samples_fname(str):    The samples file.
+
+        postprocess_fname(str):    The post-processing file.
+
+    Returns:
+        (dict, tuple):    The results (see
+        `postprocess_results.read_results()`), each region's attributes
+        with its ``extra_discard`` added (see `get_extra_discards()`), and
+        the main chain as `get_region_samples()` takes it.
+
+    Raises:
+        RuntimeError:    If the post-processing is not for the chain as it
+            is now, or did not finish cleanly.
+    """
+
+    check_no_unsaved_steps(postprocess_fname)
+    backend = HDFBackend(samples_fname, read_only=True)
+    results = read_results(postprocess_fname, backend.iteration)
+    extra_discards = get_extra_discards(results["quantile_parts"])
+    for region, attributes in results["regions"].items():
+        attributes["extra_discard"] = extra_discards.get(region, 0)
+    burn_in, thin = (
+        int(results["provenance"][key]) for key in ("burn_in", "thin")
+    )
+    labels = numpy.asarray(results["labels"])
+    blobs = backend.get_blobs(discard=burn_in, thin=thin)
+    if blobs.shape[:2] != labels.shape:
+        raise RuntimeError(
+            f"{postprocess_fname} labels {labels.shape} positions, the chain "
+            f"has {blobs.shape[:2]} after the burn-in."
+        )
+    return results, (
+        blobs,
+        backend.get_log_prob(discard=burn_in, thin=thin),
+        labels,
+        thin,
+    )
+
+
+def create_release(tic_id, config):
+    """
+    Write the release file of one target.
+
+    Args:
+        tic_id(int):    The target.
+
+        config:    The command line configuration.
+
+    Returns:
+        [dict]:    The groups (see `get_groups()`), each with its number in
+        the release (``group``).
+    """
+
+    samples_fname = config.samples_fname_pattern.format(tic_id=tic_id)
+    postprocess_fname = config.postprocess_fname_pattern.format(tic_id=tic_id)
+    results, main_chain = read_target(samples_fname, postprocess_fname)
+    groups = get_groups(results["regions"], config.release_samples)
+    released = {"blobs": [], "log_prob": [], "group": []}
+    summaries = []
+    header = [
+        (
+            "ISOINTRP",
+            get_isochrone_interpolation(samples_fname),
+            "isochrone interpolation (linear or pchip)",
         ),
+        ("NGROUPS", len(groups), "number of groups (separate solutions)"),
+    ]
+    for group in groups:
+        blobs, log_prob = get_region_samples(
+            group["region"],
+            results["regions"][group["region"]],
+            main_chain,
+            postprocess_fname,
+        )
+        if group["count"] > blobs.shape[0]:
+            raise RuntimeError(
+                f"TIC {tic_id}: group {group['group']} (region "
+                f"{group['region']}) has {blobs.shape[0]} samples, fewer "
+                f"than its share of {group['count']}."
+            )
+        drawn = draw_evenly(group["count"], blobs, log_prob)
+        released["blobs"].append(drawn[0])
+        released["log_prob"].append(drawn[1])
+        released["group"].append(numpy.full(group["count"], group["group"]))
+        summaries.append(get_group_summary(group["group"], blobs, log_prob))
+        header.extend(
+            [
+                (
+                    f"GRPWGT{group['group']}",
+                    group["weight"],
+                    f"weight of group {group['group']}",
+                ),
+                (
+                    f"GRPWLO{group['group']}",
+                    group["weight_lower"],
+                    f"lower uncertainty of GRPWGT{group['group']}",
+                ),
+                (
+                    f"GRPWHI{group['group']}",
+                    group["weight_upper"],
+                    f"upper uncertainty of GRPWGT{group['group']}",
+                ),
+            ]
+        )
+    samples = QTable(
+        rows=numpy.concatenate(released["blobs"]),
         names=SampleParams._fields,
         units=param_units,
         descriptions=param_descriptions,
     )
-    release_data.add_column(
-        log_prob[burnin::thin, :].flatten() * u.dimensionless_unscaled,
+    samples.add_column(
+        numpy.concatenate(released["log_prob"]) * u.dimensionless_unscaled,
         name="log_prob",
     )
-    med_logprob = numpy.median(release_data["log_prob"])
-    release_data = release_data[release_data["log_prob"] > med_logprob - 15]
-    ensure_directory(config.release_fname)
-
-    print("Generating diagnostic plots")
-    plot_data = plot_data.iloc[burnin * num_walkers :]
-    pdf_fname = config.release_fname.replace(".fits", "_diag.pdf")
-    with PdfPages(pdf_fname) as pdf:
-        plot_release_cdf(plot_data, release_data, config, pdf)
-        plot_release_quantile_diff(plot_data, release_data, config, pdf)
-    print(f"Diagnostic plots saved to: {pdf_fname!r}")
-    print(f"Release data stats: {release_data.info(['attributes', 'stats'])}")
-    # The isochrone interpolation of the likelihood that was sampled.
-    release_data.meta["ISOINTRP"] = get_isochrone_interpolation(
-        config.samples_fname
+    samples.add_column(
+        numpy.concatenate(released["group"]).astype(numpy.int16), name="group"
     )
-    release_data.meta["comments"] = [
-        "ISOINTRP: isochrone interpolation of the likelihood (linear or pchip)"
-    ]
-    release_data.write(config.release_fname, format="fits", overwrite=True)
-    print(f"Written to: {config.release_fname!r}")
+    write_release(
+        config.release_fname_pattern.format(tic_id=tic_id),
+        samples,
+        summaries,
+        header,
+    )
+    return groups
 
 
 def main(config):
     """Avoid polluting global namespace."""
 
-    config.chain_name = "mcmc"
-    for config.tic_id in config.tic_id_list:
-        config.samples_fname = config.samples_fname_pattern.format(
-            tic_id=config.tic_id
-        )
-        config.release_fname = config.release_fname_pattern.format(
-            tic_id=config.tic_id
-        )
-        if os.path.exists(config.release_fname):
+    for tic_id in config.tic_id_list:
+        release_fname = config.release_fname_pattern.format(tic_id=tic_id)
+        if path.exists(release_fname) and not config.overwrite:
+            print(f"Skipping {tic_id}: {release_fname!r} exists.")
             continue
-        config.burn_in = 0
-        config.thin = 1
-        try:
-            create_release(config)
-        except ValueError as err:
-            print(f"Skipping {config.tic_id}: {err}")
+        groups = create_release(tic_id, config)
+        print(
+            f"TIC {tic_id}: wrote {release_fname!r}, groups (number: region, "
+            "weight, samples): "
+            + ", ".join(
+                f"{group['group']}: {group['region']}, {group['weight']:.4g}, "
+                f"{group['count']}"
+                for group in groups
+            )
+        )
 
 
 if __name__ == "__main__":
