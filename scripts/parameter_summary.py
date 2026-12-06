@@ -77,11 +77,13 @@ def get_parameter_summary(main_chain, grouping, results, config):
     Return the best sample and the combined posterior's quantiles.
 
     The quantiles combine the regions as the error budget does (see
-    `error_budget.get_combined_quantile()`): the samples of each large region
-    after its discard and of each small region's local chain after the
-    discard stored with it, weighted by the region's weight over its number of
-    samples. The best sample has the highest log-probability in the main
-    chain's window or any local chain.
+    `error_budget.get_combined_quantile()`), weighting each sample by its
+    region's weight over the region's number of samples. Each region's
+    samples start at its latest start in the error budget: its discard (a
+    large region's, or the one stored with a small region's local chain)
+    plus the most steps any quantile skipped beyond it, as in the release
+    (TEC-156 comment of 2026-12-05). The best sample has the highest
+    log-probability in the main chain's window or any local chain.
 
     Args:
         main_chain(MainChain):    The main chain.
@@ -132,7 +134,13 @@ def get_parameter_summary(main_chain, grouping, results, config):
     best_values = get_parameter_values(
         max(candidates, key=lambda candidate: candidate[0])[1]
     )
-    discards = {label: region.discard for label, region in regions.items()}
+    # Each region from its latest start in the error budget, as the release
+    # (see `prepare_sample_release.get_extra_discards()`).
+    discards = {
+        label: region.discard
+        + max(row.chain_errors[label][3] for row in target.budget)
+        for label, region in regions.items()
+    }
     return {
         name: (
             float(best_value),
