@@ -133,9 +133,12 @@ repository's ``scripts/`` directory unless stated otherwise.
        python3 new_postprocess_job.py [--order TIC_LIST_FILE] [--nodes-per-job 2]
 
    It takes every status-6 target whose post-processing file is missing, is
-   for a shorter chain, or ran with other review settings, and passes each
-   its settings; targets listed in the order file (e.g. those expected to
-   take longest) go first. A target can also be post-processed by hand::
+   for a shorter chain, or ran with other settings (the review's, or the
+   defaults where the review set none), and passes each its settings. A
+   converged file is compared only on the accepted error and the declared
+   regions; the caps and margins matter only to unconverged ones. Targets
+   listed in the order file (e.g. those expected to take longest) go first.
+   A target can also be post-processed by hand::
 
        python3 postprocess.py TIC --local-chains --num-parallel 16
 
@@ -163,8 +166,11 @@ repository's ``scripts/`` directory unless stated otherwise.
    Set *release* to accept, *sample* to extend the main chain,
    *changed_likelihood* to restart it, or keep the target at *postprocess*
    and save changed settings (draw and local-chain caps, accepted error,
-   note, local chains declared converged); the next post-processing job then
-   reruns it.
+   main-chain and local-chain margins, note, local chains declared
+   converged); the next post-processing job then reruns it. A margin is in
+   (0, 1], 1 switching it off, and the local-chain margin is at least the
+   main-chain one; with the main-chain margin at 1, a target goes back to
+   main-chain review only if no number of draws could converge it.
 
 9. **Release (status 8).** Here, write the release files of accepted
    targets::
