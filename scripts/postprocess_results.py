@@ -316,7 +316,14 @@ def write_results(fname, provenance, labels, regions, budget):
                             row.lower_variances[region],
                             *row.variances[region],
                             *row.chain_errors[region][:3],
-                            row.chain_errors[region][3] * provenance["thin"],
+                            # In chain steps, as the region's discard: a large
+                            # region's are thinned, a local chain's are not.
+                            row.chain_errors[region][3]
+                            * (
+                                provenance["thin"]
+                                if regions[region]["large"]
+                                else 1
+                            ),
                         )
                         for row in budget
                         for region in sorted(row.variances)
