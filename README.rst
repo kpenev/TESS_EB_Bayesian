@@ -70,7 +70,7 @@ repository's ``scripts/`` directory unless stated otherwise.
 2. **Prepare (status 2).** First sync here, so the preparation machine gets
    the current statuses, exclusions and bad-SED settings (step 5)::
 
-       EXCHANGE_DIR=/mnt/md2/TESS_EBs/exchange python3 sync_jobs.py
+       python3 sync_jobs.py --exchange-dir /mnt/md2/TESS_EBs/exchange
 
    On the preparation machine (as ``kpenev``, environment ``tess-ebs``), start
    a batch; rerunning resumes, and picks up targets added since::
@@ -110,7 +110,7 @@ repository's ``scripts/`` directory unless stated otherwise.
 
 5. **Sync (any time; after reviews, before and after jobs).** Here::
 
-       EXCHANGE_DIR=/mnt/md2/TESS_EBs/exchange python3 sync_jobs.py [--dry-run] [--no-download] [--no-render]
+       python3 sync_jobs.py --exchange-dir /mnt/md2/TESS_EBs/exchange [--dry-run] [--no-download] [--no-render]
 
    It exports database snapshots for the preparation machine, pushes the
    targets' data to Juno, merges the statuses of both machines (asking about
