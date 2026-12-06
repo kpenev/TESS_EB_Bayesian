@@ -133,6 +133,12 @@ def get_settings(tic_id, chain_steps, db_session, defaults):
         "convergence_max_error": choose(
             row and row.accepted_error, "convergence_max_error"
         ),
+        "extension_main_margin": choose(
+            row and row.main_margin, "extension_main_margin"
+        ),
+        "extension_local_margin": choose(
+            row and row.local_margin, "extension_local_margin"
+        ),
         "declared_converged_regions": sorted(
             db_session.scalars(
                 select(PostprocessRegionDecision.region).where(
@@ -145,13 +151,22 @@ def get_settings(tic_id, chain_steps, db_session, defaults):
     }
 
 
-def is_due(tic_id, chain_steps, settings, defaults):
+def is_due(
+    tic_id,
+    chain_steps,
+    settings,
+    defaults,
+    verdict_settings=("convergence_max_error", "declared_converged_regions"),
+):
     """
     Return whether a target needs post-processing.
 
     It does if it has no post-processing file, the file is for a shorter
     chain, or the settings recorded in it differ from ``settings`` (files
-    from before the settings were recorded ran with ``defaults``).
+    from before the settings were recorded ran with ``defaults``). A
+    converged run is compared only on ``verdict_settings``: the others (caps
+    and margins) only steer the extensions of an unconverged run, which stop
+    once it converges (TEC-147 comment of 2026-12-06 on the margins).
     """
 
     postprocess_fname = postprocess.format(tic_id=tic_id)
@@ -161,6 +176,12 @@ def is_due(tic_id, chain_steps, settings, defaults):
         provenance = dict(results.attrs)
     if provenance.get("chain_steps") != chain_steps:
         return True
+    if provenance.get("converged"):
+        settings = {
+            name: value
+            for name, value in settings.items()
+            if name in verdict_settings
+        }
     for name, value in settings.items():
         recorded = provenance.get(name, getattr(defaults, name))
         if name == "declared_converged_regions":

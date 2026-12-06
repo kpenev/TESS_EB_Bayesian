@@ -295,24 +295,27 @@ def parse_command_line(args=None):
     parser.add_argument(
         "--extension-main-margin",
         type=float,
-        default=0.8,
+        default=0.95,
         help="Samples are extended automatically only if, with unlimited "
         "draws and local-chain steps, the error of the combined CDF (upper "
         "bounds) is at most this times --convergence-max-error at every "
-        "quantile; otherwise the target needs more main-chain sampling.",
+        "quantile; otherwise the target needs more main-chain sampling. "
+        "In (0, 1]; 1 switches the margin off (TEC-147 comment of "
+        "2026-12-06 on the margins).",
     )
     parser.add_argument(
         "--extension-local-margin",
         type=float,
-        default=0.9,
+        default=0.98,
         help="Local chains are extended until, with unlimited draws, the "
         "error of the combined CDF (upper bounds) is at most this times "
-        "--convergence-max-error at every quantile; then draws are added.",
+        "--convergence-max-error at every quantile; then draws are added. "
+        "In (0, 1], and at least --extension-main-margin.",
     )
     parser.add_argument(
         "--extension-max-draws",
         type=int,
-        default=50000,
+        default=200000,
         help="Automatic extensions give a region at most this many bridge "
         "draws per half; a target needing more is sent to review.",
     )
@@ -390,7 +393,15 @@ def parse_command_line(args=None):
         help="Draw at most this many points of each group in the corner "
         "plot (chosen at random), so small groups stay visible.",
     )
-    return parser.parse_args(args)
+    config = parser.parse_args(args)
+    for name in ("extension_main_margin", "extension_local_margin"):
+        if not 0 < getattr(config, name) <= 1:
+            parser.error(f"--{name.replace('_', '-')} must be in (0, 1].")
+    if config.extension_local_margin < config.extension_main_margin:
+        parser.error(
+            "--extension-local-margin must be at least --extension-main-margin."
+        )
+    return config
 
 
 def get_move_rates(backend, burn_in, chunk_size=1000):
@@ -868,6 +879,8 @@ def save_results(main_chain, grouping, rule, results, config):
             "extension_max_draws": config.extension_max_draws,
             "extension_max_local_steps": config.extension_max_local_steps,
             "convergence_max_error": config.convergence_max_error,
+            "extension_main_margin": config.extension_main_margin,
+            "extension_local_margin": config.extension_local_margin,
             "declared_converged_regions": numpy.array(
                 sorted(config.declared_converged_regions), dtype=int
             ),

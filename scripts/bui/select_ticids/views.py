@@ -13,6 +13,7 @@ sys.path.append(path.dirname(path.dirname(__file__)))
 # pylint: disable=wrong-import-position
 from astropy import units as units_module
 from sqlalchemy import select, update, delete, func, and_, or_
+from django.http import HttpResponseBadRequest
 from django.shortcuts import render, redirect
 from django.views import View
 from django.template.defaultfilters import slugify
@@ -181,6 +182,16 @@ def _get_postprocess_form(ticid, summary):
                     "extension_max_local_steps",
                 ),
                 ("accepted_error", "accepted error", "convergence_max_error"),
+                (
+                    "main_margin",
+                    "main-chain margin (1: off)",
+                    "extension_main_margin",
+                ),
+                (
+                    "local_margin",
+                    "local-chain margin (1: off)",
+                    "extension_local_margin",
+                ),
             )
         ],
         "note": (row.note or "") if row is not None else "",
@@ -818,6 +829,26 @@ def update_postprocess_settings(request, ticid, review_table, mode):
         for name in request.POST
         if name.startswith("declare_")
     )
+    # The same limits postprocess.py enforces, so the run cannot refuse them.
+    defaults = parse_postprocess_args(["0"])
+    margins = {
+        name: get_number(name, float)
+        for name in ("main_margin", "local_margin")
+    }
+    effective = {
+        name: (
+            getattr(defaults, f"extension_{name}") if value is None else value
+        )
+        for name, value in margins.items()
+    }
+    if not all(0 < value <= 1 for value in effective.values()) or (
+        effective["local_margin"] < effective["main_margin"]
+    ):
+        return HttpResponseBadRequest(
+            f"Margins {effective} refused: each must be in (0, 1] and the "
+            "local-chain margin at least the main-chain one (an empty field "
+            "means the default)."
+        )
     with Session.begin() as session:  # pylint: disable=no-member
         row = session.get(PostprocessSettings, ticid)
         if row is None:
@@ -826,6 +857,8 @@ def update_postprocess_settings(request, ticid, review_table, mode):
         row.max_draws = get_number("max_draws", int)
         row.max_local_steps = get_number("max_local_steps", int)
         row.accepted_error = get_number("accepted_error", float)
+        row.main_margin = margins["main_margin"]
+        row.local_margin = margins["local_margin"]
         row.note = request.POST.get("note", "").strip() or None
         session.flush()
         session.execute(

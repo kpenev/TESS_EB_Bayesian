@@ -148,6 +148,14 @@ class PostprocessSettings(
         doc="The limit on each quantile's error accepted at review instead of "
         "the default (postprocess.py's --convergence-max-error)."
     )
+    main_margin: Mapped[float | None] = mapped_column(
+        doc="The main-chain margin, in (0, 1], 1 to switch it off (default: "
+        "postprocess.py's --extension-main-margin)."
+    )
+    local_margin: Mapped[float | None] = mapped_column(
+        doc="The local-chain margin, in (0, 1], at least the main-chain one "
+        "(default: postprocess.py's --extension-local-margin)."
+    )
     note: Mapped[str | None] = mapped_column(
         doc="The reviewer's reason for the settings (human readable)."
     )
@@ -209,6 +217,26 @@ class PostprocessRegionDecision(
 for _table in (PostprocessSettings, PostprocessRegionDecision):
     if not inspect(db_engine).has_table(_table.__tablename__):
         _table.__table__.create(db_engine)
+
+# Settings added after the table was created (TEC-147 comment of 2026-12-06
+# on the margins). Like a new table, a new column made while another process
+# imports this module may make that process exit once (TEC-147 comment of
+# 2026-12-04).
+_existing_columns = {
+    column["name"]
+    for column in inspect(db_engine).get_columns(
+        PostprocessSettings.__tablename__
+    )
+}
+for _column in ("main_margin", "local_margin"):
+    if _column not in _existing_columns:
+        with db_engine.begin() as _connection:
+            _connection.execute(
+                text(
+                    f"ALTER TABLE {PostprocessSettings.__tablename__} "
+                    f"ADD COLUMN {_column} FLOAT"
+                )
+            )
 
 
 def get_ticids(plot_dir):
