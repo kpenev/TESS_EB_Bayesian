@@ -166,11 +166,23 @@ repository's ``scripts/`` directory unless stated otherwise.
    note, local chains declared converged); the next post-processing job then
    reruns it.
 
-9. **Release (status 8).** *Planned (TEC-156):* the release script writes
-   each accepted target's release file from its post-processing results,
-   appends its regions to ``data/region_weights.tsv`` and sets the status
-   to 9. ``prepare_sample_release.py`` still uses its own single burn-in
-   (TEC-151).
+9. **Release (status 8).** Here, write the release files of accepted
+   targets::
+
+       python3 prepare_sample_release.py TIC [TIC ...] [--release-samples 100000] [--overwrite]
+
+   Each file (``results/release/tess<TIC>.fits``) holds equally weighted
+   samples of the combined posterior (extension SAMPLES: the physical
+   parameters, ``log_prob`` and ``group``) and a summary per group (GROUPS:
+   each parameter's median, values at -1 and +1 sigma, and value at the
+   group's maximum posterior). Groups are the post-processing regions,
+   numbered from 1 in decreasing weight; their weights (adding up to 1) and
+   uncertainties are in the SAMPLES header. Each region's samples start at
+   its latest start in the error budget. A target is refused if its
+   post-processing is for another chain length or did not finish cleanly.
+   *Planned (TEC-156):* taking the status-8 targets from the database,
+   recording each group's region in ``data/region_weights.tsv``, setting
+   the status to 9, and a check plot of each release.
 
 TODO:
 If the system you're running on can't compile batman due to not having OpenMP, clone the batman repository and edit setup.py->compiler_has_openmp() to return false. pip3 install . in
