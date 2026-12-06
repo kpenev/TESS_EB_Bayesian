@@ -120,6 +120,7 @@ def main(config):
             {
                 "nodes_per_job": config.nodes_per_job,
                 "partition": config.partition,
+                "time_limit": config.time_limit,
                 "job_group": "prepare",
                 "job_name": config.job_name,
                 "launcher_cmd": commands_fname,

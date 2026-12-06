@@ -3,7 +3,7 @@
 #SBATCH -N @@NODES_PER_JOB@@ # Number of nodes to request
 #SBATCH --ntasks=@@NODES_PER_JOB@@ # 1 launcher task per node
 #SBATCH --cpus-per-task=64       # Reserve all 64 cores on each node
-#SBATCH --time=48:00:00
+#SBATCH --time=@@TIME_LIMIT@@
 #SBATCH --mem=375G               # Full node memory
 #SBATCH --partition=@@PARTITION@@
 #SBATCH --job-name=TESS_EBs_@@JOB_GROUP@@_@@JOB_NAME@@

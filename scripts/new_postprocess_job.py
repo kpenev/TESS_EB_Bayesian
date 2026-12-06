@@ -319,6 +319,7 @@ def write_job(targets, file_name, slurm_name, config):
                     -(-len(targets) // tic_per_node[config.hpc]),
                 ),
                 "partition": config.partition,
+                "time_limit": config.time_limit,
                 "job_group": slurm_name[0],
                 "job_name": slurm_name[1],
                 "launcher_cmd": commands_fname,
