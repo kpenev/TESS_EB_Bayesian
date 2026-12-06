@@ -655,7 +655,81 @@ def find_groups(positions, log_prob, config):
         _logger.info(
             "Stuck walkers %s -> group %d.", walkers.tolist(), stuck_groups[-1]
         )
-    return labels, coarse_labels, splits, stuck_groups
+    return _merge_emptied_halves(labels, coarse_labels, splits, stuck_groups)
+
+
+def _merge_emptied_halves(labels, coarse_labels, splits, stuck_groups):
+    """
+    Undo kept splits that moving isolated and stuck walkers out emptied.
+
+    A non-mixing split is kept only if both halves are occupied (a median of
+    walkers present above 0). Moving isolated and stuck walkers to groups of
+    their own can leave a half with almost no positions (e.g. one position of
+    a walker passing through): not a basin, and too few positions to define
+    a region. Going from the latest kept split back, a split of group g into
+    g | n with either half emptied is undone: n's positions take g's number
+    (so if g was emptied, n replaces it), and the split is no longer kept, so
+    the region rule does not replay it. A later split of n is checked first,
+    so n is emptied only if nothing split from it holds positions. The groups
+    are then renumbered without gaps, in the same order.
+
+    Args:
+        labels(array):    The group of each position, shape (steps,
+            walkers).
+
+        coarse_labels(array):    The coarse group of each position.
+
+        splits([dict]):    The splits tested (see `_find_coarse_groups()`);
+            ``kept``, ``group`` and ``new_group`` are updated.
+
+        stuck_groups([int]):    The groups of stuck walkers.
+
+    Returns:
+        (array, array, [dict], [int]):    As `find_groups()` returns.
+    """
+
+    merged = False
+    for split in reversed(splits):
+        if not split["kept"] or all(
+            numpy.median((labels == half).sum(axis=1)) > 0
+            for half in (split["group"], split["new_group"])
+        ):
+            continue
+        _logger.info(
+            "Split of group %d kept as %d | %d undone: with isolated and "
+            "stuck walkers moved out, a half has a median of 0 walkers "
+            "present (%d | %d positions); group %d takes group %d's "
+            "positions.",
+            split["group"],
+            split["group"],
+            split["new_group"],
+            int((labels == split["group"]).sum()),
+            int((labels == split["new_group"]).sum()),
+            split["group"],
+            split["new_group"],
+        )
+        labels[labels == split["new_group"]] = split["group"]
+        coarse_labels[coarse_labels == split["new_group"]] = split["group"]
+        split["kept"] = False
+        merged = True
+    if not merged:
+        return labels, coarse_labels, splits, stuck_groups
+    # The new number of each group number still in use: lookup[old] = new.
+    numbers = numpy.union1d(numpy.unique(labels), numpy.unique(coarse_labels))
+    lookup = numpy.zeros(numbers.max() + 1, dtype=labels.dtype)
+    lookup[numbers] = numpy.arange(numbers.size)
+    # Only kept splits are replayed; both their halves hold positions, so
+    # their numbers are in use (those of splits not kept may not be).
+    for split in splits:
+        if split["kept"]:
+            for key in ("group", "new_group"):
+                split[key] = int(lookup[split[key]])
+    return (
+        lookup[labels],
+        lookup[coarse_labels],
+        splits,
+        [int(lookup[group]) for group in stuck_groups],
+    )
 
 
 def is_large(in_group, min_walkers):
