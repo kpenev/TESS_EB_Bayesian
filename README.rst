@@ -142,10 +142,12 @@ repository's ``scripts/`` directory unless stated otherwise.
 
        python3 postprocess.py TIC --local-chains --num-parallel 16
 
-   Targets still assigned to a sampling job get one post-processing job per
-   sampling job, with that job's SLURM name and ``--dependency=singleton``,
-   so it never runs while that sampling job does (all the SLURM files are
-   printed; submit each). A post-processing file whose results are for a
+   Targets assigned to a running sampling job get one post-processing job
+   per such sampling job, with that job's SLURM name and
+   ``--dependency=singleton``, so it starts only after the sampling job ends
+   (all the SLURM files are printed; submit each). All other targets share
+   one job: a pending sampling job cannot write their chains, since its runs
+   refuse targets already at status 6. A post-processing file whose results are for a
    shorter chain (the main chain was extended) is deleted and
    post-processing starts afresh; the next sync then deletes the region
    decisions made for the old chain.

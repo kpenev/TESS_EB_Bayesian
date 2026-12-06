@@ -13,16 +13,20 @@ list may be longer than one job can process; a target left unfinished resumes
 in the next job (local chains and bridge draws are kept in its
 post-processing file).
 
-Targets still assigned to a sampling job (a run moves its target to
-postprocess early on, TEC-157) get one post-processing job per sampling job,
-named like it, so that SLURM's singleton dependency never runs the two at
-the same time and post-processing never reads a chain being written. The
-other targets go in one job named after ``postprocess``. Unlike
+Targets assigned to a sampling job that is running (a run moves its target
+to postprocess early on and keeps writing its chain, TEC-157) get one
+post-processing job per such sampling job, named like it, so that SLURM's
+singleton dependency starts it only after the sampling job ends and
+post-processing never reads a chain being written. A pending sampling job
+needs no such guard: its runs refuse targets already at postprocess. All
+the other targets go in one job named after ``postprocess``. Unlike
 new_sampling.py, the jobs database is not changed.
 """
 
 from datetime import datetime
 from os import path
+import re
+import subprocess
 
 import h5py
 from sqlalchemy import select
@@ -325,24 +329,52 @@ def write_job(targets, file_name, slurm_name, config):
     return job_fname
 
 
+def get_running_sampling_jobs(
+    sampling_name=re.compile(r"TESS_EBs_(\d+)_(\d+)-(\d+)$"),
+):
+    """
+    Return the sampling jobs of this user running here, as (group, job).
+
+    Sampling jobs are named ``TESS_EBs_<group>_<group>-<job>`` (see
+    slurm/<hpc>/launcher_template.slurm), as are the post-processing jobs of
+    their targets.
+    """
+
+    running = set()
+    for job_name in subprocess.run(
+        ["squeue", "-h", "--me", "-t", "RUNNING", "-o", "%j"],
+        check=True,
+        stdout=subprocess.PIPE,
+        text=True,
+    ).stdout.split():
+        parsed = sampling_name.match(job_name)
+        if parsed and parsed[1] == parsed[2]:
+            running.add((int(parsed[1]), int(parsed[3])))
+    return running
+
+
 def main(config):
     """
     Create the launcher commands files and the SLURM files.
 
-    The targets still assigned to a sampling job are post-processed by a job
-    of their own, named like that sampling job (TESS_EBs_<group>_<group>-<job>)
-    so that SLURM's singleton dependency never runs the two at the same time:
-    their chains may still be written (TEC-157 comment of 2026-12-05). The
-    other targets go in one job named after ``postprocess``.
+    The targets assigned to a running sampling job are post-processed by a
+    job of their own, named like that sampling job
+    (TESS_EBs_<group>_<group>-<job>) so that SLURM's singleton dependency
+    never runs the two at the same time: their chains may still be written
+    (TEC-157 comment of 2026-12-05). The other targets go in one job named
+    after ``postprocess``.
     """
 
     targets = get_targets(config)
     if not targets:
         print("No targets to post-process.")
         return
+    running = get_running_sampling_jobs()
     by_job = {}
     for tic_id, options, sampling_job in targets:
-        by_job.setdefault(sampling_job, []).append((tic_id, options))
+        by_job.setdefault(
+            sampling_job if sampling_job in running else None, []
+        ).append((tic_id, options))
     job_fnames = []
     for sampling_job, job_targets in sorted(
         by_job.items(), key=lambda item: (item[0] is None, item[0] or ())
