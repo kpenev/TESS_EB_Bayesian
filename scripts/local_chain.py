@@ -397,6 +397,10 @@ def run_local_chain(group, in_region, log_likelihood, config, extend=False):
             )
             if verdict == "converged" and not extend:
                 break
+        # Steps since the last periodic flush are still in the buffer: save
+        # them, so the file holds the whole chain the verdict is for (the
+        # release reads only the file).
+        backend.flush()
     with h5py.File(group["fname"], "a") as local_file:
         chain_group = local_file[group["chain_name"]]
         chain_group.attrs["verdict"] = verdict
