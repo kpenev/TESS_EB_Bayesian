@@ -21,6 +21,7 @@ from bui.db_interface import Session
 from bui.select_ticids.data_model import (
     PostprocessRegionDecision,
     PostprocessSettings,
+    clear_skip_review,
     status_values,
 )
 from bui.select_ticids.path_util import get_render_dir
@@ -123,20 +124,26 @@ def check_postprocess_files(fnames):
     Args:
         fnames([str]):    The names of the files downloaded (in the
             directory of paths.postprocess).
+
+    Returns:
+        [str]:    The names of the files kept.
     """
 
+    kept = []
     for fname in fnames:
         full_fname = path.join(path.dirname(postprocess), fname)
         try:
             with h5py.File(full_fname, "r") as results:
                 if "stop_reason" not in results.attrs:
                     raise KeyError("no results yet")
+            kept.append(fname)
         except (OSError, KeyError) as error:
             os.remove(full_fname)
             print(
                 f"   removed {fname}: copied while being written, or before "
                 f"its first results ({error}); the next sync copies it again."
             )
+    return kept
 
 
 def record_verdicts(tic_ids, dry_run):
@@ -154,9 +161,12 @@ def record_verdicts(tic_ids, dry_run):
         tic_ids([int]):    The targets.
 
         dry_run(bool):    Only count the rows that would change.
+
+    Returns:
+        [int]:    The targets whose verdict changed (or would change).
     """
 
-    changed = 0
+    changed = []
     stale_decisions = 0
     with Session.begin() as session:  # pylint: disable=no-member
         for tic_id in tic_ids:
@@ -180,7 +190,7 @@ def record_verdicts(tic_ids, dry_run):
                 getattr(row, name) == value for name, value in verdict.items()
             ):
                 continue
-            changed += 1
+            changed.append(tic_id)
             if dry_run:
                 continue
             if row is None:
@@ -197,9 +207,10 @@ def record_verdicts(tic_ids, dry_run):
             ).rowcount
     print(
         f"Post-processing verdicts {'to record' if dry_run else 'recorded'}: "
-        f"{changed}; region decisions for other chain lengths deleted: "
+        f"{len(changed)}; region decisions for other chain lengths deleted: "
         f"{stale_decisions}."
     )
+    return changed
 
 
 def download_to_postprocess(
@@ -246,8 +257,22 @@ def download_to_postprocess(
         postprocess, tic_ids, config, "post-processing files"
     )
     if not config.dry_run:
-        check_postprocess_files(fnames)
-    record_verdicts(tic_ids, config.dry_run)
+        fnames = check_postprocess_files(fnames)
+    # New results are to be reviewed again, even if the review was disabled
+    # while they were pending: a new file from the host, or a changed verdict
+    # (which also catches files post-processed here).
+    new_results = set(record_verdicts(tic_ids, config.dry_run)).union(
+        tic_id
+        for tic_id in tic_ids
+        if path.basename(postprocess.format(tic_id=tic_id)) in fnames
+    )
+    print(
+        f"Review {'to re-enable' if config.dry_run else 're-enabled'} for the "
+        f"new results of {len(new_results)} targets."
+    )
+    if not config.dry_run:
+        for tic_id in sorted(new_results):
+            clear_skip_review(tic_id)
     return samples_status or results_status
 
 
