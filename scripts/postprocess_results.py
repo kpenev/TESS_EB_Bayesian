@@ -8,6 +8,9 @@ added. The layout is in the TEC-142 comments on stage B and stage C
 (2026-12-01).
 """
 
+from os import path
+
+import git
 import h5py
 import numpy
 
@@ -15,6 +18,11 @@ from bridge_sampling import ReferenceDensity
 
 # The seed of each random generator is [seed, region, purpose, half, batch].
 _purposes = {"split": 0, "fit": 1, "draws": 2}
+
+# From this commit on, a small region's extra discard (``quantile_parts``) is
+# stored in its local chain's steps; before it, it was multiplied by the main
+# chain's thinning, though local chains are not thinned.
+_extra_discard_fix = "798b1491559d98257167f388cfbe29ac1186c2bf"
 
 
 class HalfDraws:
@@ -397,6 +405,45 @@ def write_parameters(fname, parameters, levels):
         output["parameters"].attrs["levels"] = list(levels)
 
 
+def _read_region_error_parts(output, provenance, regions):
+    """
+    Return each region's contribution to each quantile's error, as stored.
+
+    The table ``quantile_parts`` has one row per quantile of the combined
+    posterior and region. Among its columns, ``extra_discard`` is how many
+    more steps of the region's chain, beyond the region's own discard, were
+    skipped for that quantile.
+
+    Files written before commit 798b149 store ``extra_discard`` of small
+    regions (sampled by local chains) too large: multiplied by the main
+    chain's thinning, though local chains are not thinned. For those files
+    (recognized by their ``git_hash``), it is divided back.
+
+    Args:
+        output(h5py.File):    The post-processing file.
+
+        provenance(dict):    Its root's attributes.
+
+        regions(dict):    Its regions' attributes.
+
+    Returns:
+        [tuple]:    The rows, the quantity decoded.
+    """
+
+    parts = output["quantile_parts"][()]
+    small = [
+        region
+        for region, attributes in regions.items()
+        if not attributes["large"]
+    ]
+    if small and not git.Repo(
+        path.dirname(path.dirname(path.abspath(__file__)))
+    ).is_ancestor(_extra_discard_fix, str(provenance["git_hash"])):
+        in_small = numpy.isin(parts["region"], small)
+        parts["extra_discard"][in_small] //= int(provenance["thin"])
+    return [(row["quantity"].decode(), *row.tolist()[1:]) for row in parts]
+
+
 def read_results(fname, chain_steps=None):
     """
     Read a target's post-processing results.
@@ -455,10 +502,9 @@ def read_results(fname, chain_steps=None):
                 (row["quantity"].decode(), *row.tolist()[1:])
                 for row in output["quantiles"][()]
             ],
-            "quantile_parts": [
-                (row["quantity"].decode(), *row.tolist()[1:])
-                for row in output["quantile_parts"][()]
-            ],
+            "quantile_parts": _read_region_error_parts(
+                output, provenance, regions
+            ),
             "parameters": {
                 "levels": list(output["parameters"].attrs["levels"]),
                 "values": {
