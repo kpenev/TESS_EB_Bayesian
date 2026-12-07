@@ -253,3 +253,20 @@ a.replot {
     width: 100%;
     box-sizing: border-box;
 }
+
+/* The apply buttons side by side, together as tall as the single link shown
+ * when nothing is pending; each label on one line. */
+.navbar .nav-controls .apply-buttons {
+    flex-direction: row;
+    height: 50%;
+    gap: 4px;
+}
+
+.navbar .nav-controls .apply-buttons form {
+    flex: 1;
+}
+
+.navbar .nav-controls .apply-buttons button.replot {
+    height: 100%;
+    white-space: nowrap;
+}
