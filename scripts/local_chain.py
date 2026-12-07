@@ -37,9 +37,11 @@ _git_hash = str(
 # The HDF5 group of the post-processing file holding the local chains, each in
 # a group of its own (with its verdict and provenance).
 _chains_group = "local_chains"
-# The longest file name most file systems allow (bytes); HDF5 group names
-# have no such limit.
-_max_fname_length = 255
+# The longest name of a local chain's buffer file before it is replaced by a
+# hash: well under the 255 bytes most file systems allow, since the buffer's
+# temporary replacements add a suffix (".XXXXXXXX.tmp"); HDF5 group names have
+# no such limit.
+_max_fname_length = 200
 
 
 def check_likelihood(log_likelihood, positions, log_prob, pool, num_checks=5):
