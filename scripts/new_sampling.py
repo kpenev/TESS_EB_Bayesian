@@ -258,18 +258,18 @@ def copy_seeded_samples(tic_ids):
 
     Copies the samples file written by the preparation (`paths.samples_seeded`)
     to where sampling reads and extends it (`paths.samples`), leaving the
-    prepared one untouched. Every target is checked before anything is
-    copied.
+    prepared one untouched. A target that already has a chain grown from its
+    preparation continues it: the chain is never replaced. Every target is
+    checked before anything is copied.
 
     Raises:
         FileNotFoundError:    If a target has no prepared samples file.
 
-        FileExistsError:    If a target already has a chain: it may be being
-            sampled, and is never replaced.
+        FileExistsError:    If a target's chain is older than its prepared
+            samples file (see `check_seeded_samples()`).
     """
 
-    check_seeded_samples(tic_ids)
-    for tic_id in tic_ids:
+    for tic_id in check_seeded_samples(tic_ids):
         destination = samples.format(tic_id=tic_id)
         os.makedirs(os.path.dirname(destination), exist_ok=True)
         shutil.copy2(samples_seeded.format(tic_id=tic_id), destination)
@@ -277,15 +277,22 @@ def copy_seeded_samples(tic_ids):
 
 def check_seeded_samples(tic_ids):
     """
-    Check that each target's chain can be started (see
+    Check that each target's chain can be started or continued (see
     `copy_seeded_samples()`), without copying anything.
+
+    Returns:
+        list:    The targets without a chain, whose prepared walkers are to be
+        copied.
 
     Raises:
         FileNotFoundError:    If a target has no prepared samples file.
 
-        FileExistsError:    If a target already has a chain.
+        FileExistsError:    If a target's chain is older than its prepared
+            samples file: it was prepared again after its chain started, so
+            whether to keep the chain is a decision to make by hand.
     """
 
+    to_copy = []
     for tic_id in tic_ids:
         source = samples_seeded.format(tic_id=tic_id)
         destination = samples.format(tic_id=tic_id)
@@ -293,10 +300,14 @@ def check_seeded_samples(tic_ids):
             raise FileNotFoundError(
                 f"No prepared walkers for TIC {tic_id}: {source}"
             )
-        if os.path.exists(destination):
+        if not os.path.exists(destination):
+            to_copy.append(tic_id)
+        elif os.path.getmtime(source) > os.path.getmtime(destination):
             raise FileExistsError(
-                f"TIC {tic_id} already has a chain: {destination}"
+                f"TIC {tic_id} was prepared again after its chain started: "
+                f"{source} is newer than {destination}."
             )
+    return to_copy
 
 
 def create_job(  # pylint: disable=too-many-arguments, too-many-positional-arguments
