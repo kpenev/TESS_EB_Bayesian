@@ -174,10 +174,24 @@ repository's ``scripts/`` directory unless stated otherwise.
    main-chain one; with the main-chain margin at 1, a target goes back to
    main-chain review only if no number of draws could converge it.
 
-9. **Release (status 8).** Here, write the release files of accepted
-   targets::
+9. **Release (status 8).** Here, release the accepted targets::
 
-       python3 prepare_sample_release.py TIC [TIC ...] [--release-samples 100000] [--overwrite]
+       python3 prepare_sample_release.py [TIC ...] [--release-samples 100000] [--overwrite]
+       python3 fill_found_details.py [--num-parallel 4]
+
+   Without TICs it takes every status-8 target. For each, it writes the
+   release file, or keeps one newer than the target's samples and
+   post-processing files (``--overwrite`` writes it again) after checking it
+   has the current groups. A status-8 target then gets its rows in
+   ``data/region_weights.tsv`` (one per post-processing region: kind, bridge
+   weight against the chain fraction, walkers, likelihood, cost; columns
+   described in ``region_table.py``; commit it to git by hand) and status 9
+   (finished). A target that fails keeps its status, the others go on, and
+   the failures are listed at the end. Post-processing files from before
+   2026-12-07 lack how their regions were found (split dips and crossing
+   rates, isolated sets' closest approach), so those columns stay blank
+   until ``fill_found_details.py`` fills them in by redoing the grouping
+   (minutes and a few GB per target); rerun it after each release.
 
    Each file (``results/release/tess<TIC>.fits``) holds equally weighted
    samples of the combined posterior (extension SAMPLES: the physical
@@ -193,9 +207,7 @@ repository's ``scripts/`` directory unless stated otherwise.
    parameter, and its fraction of samples below each reviewed quantile
    minus the level, against the convergence limit. The release is refused if
    it is further from those samples at a reviewed quantile than its own
-   sampling noise allows. *Planned (TEC-156):* taking the status-8 targets
-   from the database, recording each group's region in
-   ``data/region_weights.tsv`` and setting the status to 9.
+   sampling noise allows (5 sigma).
 
 TODO:
 If the system you're running on can't compile batman due to not having OpenMP, clone the batman repository and edit setup.py->compiler_has_openmp() to return false. pip3 install . in

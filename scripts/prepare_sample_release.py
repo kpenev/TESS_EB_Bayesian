@@ -4,17 +4,25 @@ Write the public release file of post-processed targets (TEC-156).
 
 The release holds equally weighted samples of the combined posterior: each
 group (a region of the post-processing) contributes samples in proportion to
-its weight, drawn evenly spaced from its samples after their discard (the
-main chain's for a large region, its confined local chain's for a small one).
+its weight, drawn from its samples after their discard (the main chain's for
+a large region, its confined local chain's for a small one): each walker's
+share, evenly spaced along its chain.
 The header gives each group's weight and its uncertainties; the GROUPS
 extension gives, per group, each parameter's median, percentiles at -1 and +1
 sigma of a normal distribution and value at the group's maximum posterior.
 Groups are numbered from 1 in decreasing weight; groups whose share rounds to
 no sample are left out and the weights of the rest renormalized (TEC-156
 comment of 2026-12-05).
+
+Without TIC IDs it releases every target with status release (8). A target
+at release then gets its rows in the region table (see `region_table`) and
+the status finished (9); a target that fails keeps its status, and the
+others go on (TEC-156 comment of 2026-12-06).
 """
 
 import pickle
+import sys
+import traceback
 from glob import glob
 from os import path
 
@@ -24,12 +32,20 @@ from astropy.io import fits
 from astropy.table import QTable
 from general_purpose_python_modules import ensure_directory
 from scipy.stats import norm
+from sqlalchemy import select
 
+from bui.db_interface import Session
+from bui.select_ticids.data_model import (
+    get_ticid_select_tables,
+    status_values,
+)
 from command_line_util import create_parser
 from hacked_emcee_hdf5_backend import HDFBackend
 from mcmc_sampling import get_isochrone_interpolation
+from postprocess import parse_command_line as parse_postprocess_args
 from postprocess_results import read_results
 import paths
+from region_table import get_region_rows, replace_target_rows
 from release_check import check_quantiles, write_check
 from sample_params import SampleParams, param_units, param_descriptions
 
@@ -40,9 +56,23 @@ def parse_command_line(args=None):
     parser = create_parser()
     parser.add_argument(
         "tic_id_list",
-        nargs="+",
+        nargs="*",
         type=int,
-        help="The TIC IDs for which to prepare a release of the samples.",
+        help="The TIC IDs for which to prepare a release of the samples "
+        "(default: every target with status release). Only targets with "
+        "status release get rows in the region table and the status "
+        "finished.",
+    )
+    parser.add_argument(
+        "--review-table",
+        default="sample_prsa",
+        help="The BUI table of the reviewed TICs.",
+    )
+    parser.add_argument(
+        "--region-table-fname",
+        default=paths.region_table,
+        help="The table of the released targets' regions (see "
+        "region_table.py).",
     )
     parser.add_argument(
         "--samples-fname-pattern",
@@ -74,7 +104,8 @@ def parse_command_line(args=None):
     parser.add_argument(
         "--overwrite",
         action="store_true",
-        help="Replace existing release files instead of skipping them.",
+        help="Write the release files again even if they are newer than the "
+        "samples and post-processing files (they are kept otherwise).",
     )
     return parser.parse_args(args)
 
@@ -189,7 +220,9 @@ def get_extra_discards(region_error_parts):
     return extra_discards
 
 
-def get_region_samples(region, attributes, main_chain, postprocess_fname):
+def get_region_samples(
+    region, attributes, main_chain, postprocess_fname, positions=False
+):
     """
     Return a region's samples after its discard and extra discard.
 
@@ -201,16 +234,20 @@ def get_region_samples(region, attributes, main_chain, postprocess_fname):
             the steps of the region's chain to skip after its discard (see
             `read_target()`).
 
-        main_chain((array, array, array, int)):    The main chain's blobs and
-            log-probabilities after the burn-in (thinned), the region of each
-            of those positions, and the thinning.
+        main_chain((array, array, array, int)):    The main chain's blobs (or
+            positions) and log-probabilities after the burn-in (thinned), the
+            region of each of those positions, and the thinning.
 
         postprocess_fname(str):    The post-processing file, which holds the
             local chains.
 
+        positions(bool):    Return the positions (sampling coordinates)
+            instead of the blobs; ``main_chain`` must then hold positions.
+
     Returns:
-        (array, array):    The blobs, shape (samples, parameters), and the
-        log-probabilities of the samples, in the order of the chain's steps.
+        (array, array, array):    The blobs (or positions), shape (samples,
+        parameters), the log-probabilities and the walker of the samples, in
+        the order of the chain's steps.
     """
 
     if "local_chain" in attributes:
@@ -219,18 +256,27 @@ def get_region_samples(region, attributes, main_chain, postprocess_fname):
         local_chain = HDFBackend(
             postprocess_fname, name=attributes["local_chain"], read_only=True
         )
-        blobs = local_chain.get_blobs(discard=discard)
-        return (
-            blobs.reshape(-1, blobs.shape[-1]),
-            local_chain.get_log_prob(discard=discard).ravel(),
+        values = (
+            local_chain.get_chain(discard=discard)
+            if positions
+            else local_chain.get_blobs(discard=discard)
         )
-    blobs, log_prob, labels, thin = main_chain
+        return (
+            values.reshape(-1, values.shape[-1]),
+            local_chain.get_log_prob(discard=discard).ravel(),
+            numpy.tile(numpy.arange(values.shape[1]), values.shape[0]),
+        )
+    values, log_prob, labels, thin = main_chain
     # Both discards are in steps after the burn-in, multiples of the thinning.
     start = (
         int(attributes["discard"]) + int(attributes["extra_discard"])
     ) // thin
     in_region = labels[start:] == region
-    return blobs[start:][in_region], log_prob[start:][in_region]
+    return (
+        values[start:][in_region],
+        log_prob[start:][in_region],
+        numpy.nonzero(in_region)[1],
+    )
 
 
 def draw_evenly(count, *samples):
@@ -358,9 +404,128 @@ def read_target(samples_fname, postprocess_fname):
     )
 
 
-def create_release(tic_id, config):
+def is_up_to_date(release_fname, source_fnames):
+    """Return whether a release file exists and is newer than its sources."""
+
+    return path.exists(release_fname) and path.getmtime(release_fname) > max(
+        path.getmtime(fname) for fname in source_fnames
+    )
+
+
+def check_kept_release(release_fname, groups):
     """
-    Write the release file of one target.
+    Refuse a release file kept from an earlier run unless it has the groups.
+
+    Args:
+        release_fname(str):    The release file.
+
+        groups([dict]):    The groups the release would have now (see
+            `get_groups()`).
+
+    Raises:
+        RuntimeError:    If the file's number of groups, a group's weight or
+            its number of samples differs from ``groups``.
+    """
+
+    with fits.open(release_fname) as release:
+        header = release["SAMPLES"].header
+        counts = numpy.bincount(
+            release["SAMPLES"].data["group"], minlength=len(groups) + 1
+        )
+    found = (header["NGROUPS"], counts.size - 1)
+    if found != (len(groups), len(groups)) or not all(
+        numpy.isclose(header[f"GRPWGT{group['group']}"], group["weight"])
+        and counts[group["group"]] == group["count"]
+        for group in groups
+    ):
+        raise RuntimeError(
+            f"{release_fname} does not have the groups of the current "
+            "post-processing (number, weights or samples): write it again "
+            "with --overwrite."
+        )
+
+
+def get_table_rows(target, fnames, groups):
+    """
+    Return the region table's rows of a target (see `region_table`).
+
+    Args:
+        target((dict, tuple)):    The target's results and main chain, as
+            `read_target()` returns them.
+
+        fnames((str, str)):    The samples file and the post-processing file.
+
+        groups([dict]):    The groups of the release (see `get_groups()`).
+
+    Returns:
+        [dict]:    See `region_table.get_region_rows()`.
+    """
+
+    results, main_chain = target
+    provenance = results["provenance"]
+    positions = HDFBackend(fnames[0], read_only=True).get_chain(
+        discard=int(provenance["burn_in"]), thin=int(provenance["thin"])
+    )
+    return get_region_rows(
+        results,
+        main_chain[2],
+        {
+            region: get_region_samples(
+                region,
+                attributes,
+                (positions, *main_chain[1:]),
+                fnames[1],
+                positions=True,
+            )[:2]
+            for region, attributes in results["regions"].items()
+        },
+        groups,
+        # Not recorded in the post-processing file; never changed.
+        parse_postprocess_args(["0"]).bridge_draws,
+    )
+
+
+def get_status(tic_id, config):
+    """Return a target's status in the review table."""
+
+    # This is actually a class
+    # pylint: disable=invalid-name
+    SelectTable = get_ticid_select_tables(config.review_table, must_exist=True)[
+        0
+    ]
+    # pylint: enable=invalid-name
+    with Session.begin() as db_session:  # pylint: disable=no-member
+        return db_session.get(SelectTable, tic_id).status
+
+
+def set_finished(tic_id, config):
+    """Set a target's status from release to finished (8 -> 9)."""
+
+    # This is actually a class
+    # pylint: disable=invalid-name
+    SelectTable = get_ticid_select_tables(config.review_table, must_exist=True)[
+        0
+    ]
+    # pylint: enable=invalid-name
+    with Session.begin() as db_session:  # pylint: disable=no-member
+        entry = db_session.get(SelectTable, tic_id)
+        if entry.status != status_values["release"]:
+            raise RuntimeError(
+                f"TIC {tic_id} changed status to {entry.status} while it was "
+                "being released."
+            )
+        entry.status = status_values["finished"]
+
+
+def release_target(tic_id, config):
+    """
+    Release one target: its release file, then for a target at release (8)
+    its rows of the region table and the status finished (9).
+
+    A release file newer than the target's samples and post-processing files
+    is kept (unless ``config.overwrite``), after checking that it has the
+    groups of the current post-processing; otherwise it is written (TEC-156
+    comment of 2026-12-06).
 
     Args:
         tic_id(int):    The target.
@@ -368,25 +533,64 @@ def create_release(tic_id, config):
         config:    The command line configuration.
 
     Returns:
-        [dict]:    The groups (see `get_groups()`), each with its number in
-        the release (``group``).
+        ([dict], bool):    The groups (see `get_groups()`), and whether the
+        release file was kept.
+    """
+
+    fnames = (
+        config.samples_fname_pattern.format(tic_id=tic_id),
+        config.postprocess_fname_pattern.format(tic_id=tic_id),
+    )
+    release_fname = config.release_fname_pattern.format(tic_id=tic_id)
+    target = read_target(*fnames)
+    groups = get_groups(target[0]["regions"], config.release_samples)
+    kept = not config.overwrite and is_up_to_date(release_fname, fnames)
+    if kept:
+        check_kept_release(release_fname, groups)
+    else:
+        create_release(tic_id, target, groups, config)
+    if get_status(tic_id, config) == status_values["release"]:
+        replace_target_rows(
+            config.region_table_fname,
+            tic_id,
+            get_table_rows(target, fnames, groups),
+        )
+        set_finished(tic_id, config)
+    return groups, kept
+
+
+def create_release(tic_id, target, groups, config):
+    """
+    Write the release file of one target.
+
+    Args:
+        tic_id(int):    The target.
+
+        target((dict, tuple)):    Its results and main chain, as
+            `read_target()` returns them.
+
+        groups([dict]):    The groups of the release (see `get_groups()`).
+
+        config:    The command line configuration.
     """
 
     samples_fname = config.samples_fname_pattern.format(tic_id=tic_id)
     postprocess_fname = config.postprocess_fname_pattern.format(tic_id=tic_id)
-    results, main_chain = read_target(samples_fname, postprocess_fname)
+    results, main_chain = target
     region_samples = {
         region: get_region_samples(
             region, attributes, main_chain, postprocess_fname
         )
         for region, attributes in results["regions"].items()
     }
-    groups = get_groups(results["regions"], config.release_samples)
     released, summaries, header = draw_release(tic_id, groups, region_samples)
     check_release(
         (tic_id, config.check_fname_pattern.format(tic_id=tic_id)),
         results,
-        region_samples,
+        {
+            region: samples[:2]  # Without the walkers.
+            for region, samples in region_samples.items()
+        },
         released,
     )
     samples = QTable(
@@ -412,7 +616,6 @@ def create_release(tic_id, config):
         ]
         + header,
     )
-    return groups
 
 
 def draw_release(tic_id, groups, region_samples):
@@ -424,8 +627,8 @@ def draw_release(tic_id, groups, region_samples):
 
         groups([dict]):    The groups (see `get_groups()`).
 
-        region_samples(dict):    Each region's samples after its start (see
-            `get_region_samples()`).
+        region_samples(dict):    Each region's samples after its start, with
+            their walkers (see `get_region_samples()`).
 
     Returns:
         (dict, [dict], [tuple]):    The released ``blobs``, ``log_prob`` and
@@ -441,14 +644,20 @@ def draw_release(tic_id, groups, region_samples):
     summaries = []
     header = [("NGROUPS", len(groups), "number of groups (separate solutions)")]
     for group in groups:
-        blobs, log_prob = region_samples[group["region"]]
+        blobs, log_prob, walkers = region_samples[group["region"]]
         if group["count"] > blobs.shape[0]:
             raise RuntimeError(
                 f"TIC {tic_id}: group {group['group']} (region "
                 f"{group['region']}) has {blobs.shape[0]} samples, fewer "
                 f"than its share of {group['count']}."
             )
-        drawn = draw_evenly(group["count"], blobs, log_prob)
+        # Walker by walker, each in step order: the evenly spaced draws then
+        # take each walker's share (to within one sample) evenly spaced along
+        # its chain. In step order they took the same walkers again and
+        # again, up to 9 times the noise of independent draws away from the
+        # samples (TEC-156 comment of 2026-12-06 on the draws).
+        order = numpy.argsort(walkers, kind="stable")
+        drawn = draw_evenly(group["count"], blobs[order], log_prob[order])
         released["blobs"].append(drawn[0])
         released["log_prob"].append(drawn[1])
         released["group"].append(
@@ -545,24 +754,56 @@ def check_release(target, results, region_samples, released):
         )
 
 
-def main(config):
-    """Avoid polluting global namespace."""
+def get_release_targets(config):
+    """Return the targets with status release (8), by TIC ID."""
 
-    for tic_id in config.tic_id_list:
+    # This is actually a class
+    # pylint: disable=invalid-name
+    SelectTable = get_ticid_select_tables(config.review_table, must_exist=True)[
+        0
+    ]
+    # pylint: enable=invalid-name
+    with Session.begin() as db_session:  # pylint: disable=no-member
+        return db_session.scalars(
+            select(SelectTable.id)
+            .where(SelectTable.status == status_values["release"])
+            .order_by(SelectTable.id)
+        ).all()
+
+
+def main(config):
+    """
+    Release the targets, continuing past failures; exit 1 if any failed.
+
+    A failed target keeps its status (TEC-156 comment of 2026-12-06).
+    """
+
+    tic_ids = config.tic_id_list or get_release_targets(config)
+    failed = []
+    for tic_id in tic_ids:
         release_fname = config.release_fname_pattern.format(tic_id=tic_id)
-        if path.exists(release_fname) and not config.overwrite:
-            print(f"Skipping {tic_id}: {release_fname!r} exists.")
+        try:
+            groups, kept = release_target(tic_id, config)
+        except Exception:  # pylint: disable=broad-exception-caught
+            traceback.print_exc()
+            failed.append(tic_id)
             continue
-        groups = create_release(tic_id, config)
         print(
-            f"TIC {tic_id}: wrote {release_fname!r}, groups (number: region, "
-            "weight, samples): "
+            f"TIC {tic_id}: {'kept' if kept else 'wrote'} {release_fname!r}, "
+            "groups (number: region, weight, samples): "
             + ", ".join(
                 f"{group['group']}: {group['region']}, {group['weight']:.4g}, "
                 f"{group['count']}"
                 for group in groups
             )
         )
+    print(f"Released {len(tic_ids) - len(failed)} of {len(tic_ids)} targets.")
+    if failed:
+        print(
+            f"{len(failed)} failed (status unchanged): "
+            + " ".join(str(tic_id) for tic_id in failed)
+        )
+        sys.exit(1)
 
 
 if __name__ == "__main__":

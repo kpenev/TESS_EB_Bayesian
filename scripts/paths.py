@@ -52,6 +52,8 @@ postprocess = path.join(
 release = path.join(results_dir, "release", "tess{tic_id:d}.fits")
 # The check of each release against its post-processing (not public).
 release_check = path.join(results_dir, "release_checks", "tess{tic_id:d}.pdf")
+# One row per post-processing region of each released target (git tracked).
+region_table = path.join(data_dir, "region_weights.tsv")
 convergence_pickle = path.join(
     results_dir, "archived", "tess{tic_id:d}_archived.pkl"
 )
