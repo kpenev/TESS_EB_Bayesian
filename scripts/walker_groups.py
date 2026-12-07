@@ -595,11 +595,14 @@ def find_groups(positions, log_prob, config):
             ``thin``).
 
     Returns:
-        (array, array, [dict], [int]):
+        (array, array, [dict], [int], dict):
             The group of each position, shape (steps, walkers), its coarse
             group (before isolated and stuck walkers got their own groups),
             the record of each split tested (see `_find_coarse_groups()`),
-            and the groups of stuck walkers, which are to be discarded.
+            the groups of stuck walkers, which are to be discarded, and the
+            closest approach of each isolated group's walkers to the other
+            walkers of their coarse group, relative to the walkers' spreads
+            (see `_find_isolated_walkers()`), by group.
     """
 
     coarse_labels, splits = _find_coarse_groups(positions, log_prob, config)
@@ -655,7 +658,39 @@ def find_groups(positions, log_prob, config):
         _logger.info(
             "Stuck walkers %s -> group %d.", walkers.tolist(), stuck_groups[-1]
         )
-    return _merge_emptied_halves(labels, coarse_labels, splits, stuck_groups)
+    before_merge = labels.copy()
+    grouping = _merge_emptied_halves(
+        labels, coarse_labels, splits, stuck_groups
+    )
+    return (*grouping, _get_separations(isolated, before_merge, grouping[0]))
+
+
+def _get_separations(isolated, before_merge, labels):
+    """
+    Return the closest approach of each isolated group, by its final number.
+
+    Undoing emptied splits (`_merge_emptied_halves()`) renumbers the groups,
+    so an isolated group's final number is the final label of one of its
+    positions.
+
+    Args:
+        isolated([dict]):    The isolated groups, as
+            `_find_isolated_walkers()` returns them.
+
+        before_merge(array):    The group of each position before the
+            renumbering.
+
+        labels(array):    The group of each position after it.
+
+    Returns:
+        dict:    The closest approach (``separation``) by group.
+    """
+
+    separations = {}
+    for group in isolated:
+        step, walker = numpy.argwhere(before_merge == group["group"])[0]
+        separations[int(labels[step, walker])] = group["separation"]
+    return separations
 
 
 def _merge_emptied_halves(labels, coarse_labels, splits, stuck_groups):
@@ -685,7 +720,8 @@ def _merge_emptied_halves(labels, coarse_labels, splits, stuck_groups):
         stuck_groups([int]):    The groups of stuck walkers.
 
     Returns:
-        (array, array, [dict], [int]):    As `find_groups()` returns.
+        (array, array, [dict], [int]):    The first four of what
+        `find_groups()` returns.
     """
 
     merged = False
@@ -753,3 +789,81 @@ def is_large(in_group, min_walkers):
     """
 
     return bool(numpy.median(in_group.sum(axis=1)) >= min_walkers)
+
+
+def get_found_by(region, labels, coarse_labels):
+    """
+    Return how the grouping found a region.
+
+    Args:
+        region(int):    The region.
+
+        labels(array):    The group of each main-chain position.
+
+        coarse_labels(array):    The coarse group of each position (before
+            isolated and stuck walkers got their own groups).
+
+    Returns:
+        str:    ``"whole"`` if the target has a single coarse group and this
+        is its main region, ``"split"`` if it is the main region of a coarse
+        group from a kept split (step 1a), ``"isolated"`` for a set of walkers
+        isolated within its coarse group (step 1b), ``"several"`` if its
+        positions are in more than one coarse group. The main region of a
+        coarse group is the one with most of its positions.
+    """
+
+    coarse = numpy.unique(coarse_labels[labels == region])
+    if coarse.size > 1:
+        return "several"
+    in_coarse = coarse_labels == coarse[0]
+    groups, counts = numpy.unique(labels[in_coarse], return_counts=True)
+    if groups[counts.argmax()] != region:
+        return "isolated"
+    return "whole" if numpy.unique(coarse_labels).size == 1 else "split"
+
+
+def get_found_details(region, found_by, grouping):
+    """
+    Return the measurements behind how the grouping found a region.
+
+    Args:
+        region(int):    The region.
+
+        found_by(str):    How it was found (see `get_found_by()`).
+
+        grouping((array, array, [dict], dict)):    The group and the coarse
+            group of each main-chain position, the splits tested and the
+            closest approach of each isolated group (see `find_groups()`).
+
+    Returns:
+        dict:    For the main region of a coarse group from kept splits
+        (``"split"``), ``split_dips`` and ``split_crossing_rates``: the
+        density dip and the crossing rate (walker moves between the halves
+        per position in the smaller half, see `_bisect()`) of each kept split
+        bounding its coarse group (more than one if that group was split
+        again). The mixing test's burn-in is not given: a split is kept
+        because its walkers do not mix, so it never ends. For an isolated
+        set (``"isolated"``), ``closest_approach``: its walkers' closest
+        approach to the other walkers of their coarse group, relative to
+        their spreads (NaN if the coarse group's largest linked set of
+        walkers did not hold most of its positions, so that this region is
+        not the set isolated). Nothing for other regions.
+    """
+
+    labels, coarse_labels, splits, separations = grouping
+    if found_by == "isolated":
+        return {"closest_approach": float(separations.get(region, numpy.nan))}
+    if found_by != "split":
+        return {}
+    coarse = coarse_labels[labels == region][0]
+    bounding = [
+        split
+        for split in splits
+        if split["kept"] and coarse in (split["group"], split["new_group"])
+    ]
+    return {
+        "split_dips": [float(split["dip"]) for split in bounding],
+        "split_crossing_rates": [
+            float(split["crossing_rate"]) for split in bounding
+        ],
+    }

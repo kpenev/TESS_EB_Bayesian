@@ -45,7 +45,12 @@ from postprocess_results import (
 )
 from regions import build_region_rule
 from sample_params import SampleParams
-from walker_groups import find_groups, is_large
+from walker_groups import (
+    find_groups,
+    get_found_by,
+    get_found_details,
+    is_large,
+)
 
 _logger = logging.getLogger(__name__)
 
@@ -652,37 +657,6 @@ def plot_main_chain(main_chain, labels, discarded, config):
     plot_groups(labels, plot_data, ranges, discarded, config)
 
 
-def get_found_by(region, labels, coarse_labels):
-    """
-    Return how the grouping found a region.
-
-    Args:
-        region(int):    The region.
-
-        labels(array):    The group of each main-chain position.
-
-        coarse_labels(array):    The coarse group of each position (before
-            isolated and stuck walkers got their own groups).
-
-    Returns:
-        str:    ``"whole"`` if the target has a single coarse group and this
-        is its main region, ``"split"`` if it is the main region of a coarse
-        group from a kept split (step 1a), ``"isolated"`` for a set of walkers
-        isolated within its coarse group (step 1b), ``"several"`` if its
-        positions are in more than one coarse group. The main region of a
-        coarse group is the one with most of its positions.
-    """
-
-    coarse = numpy.unique(coarse_labels[labels == region])
-    if coarse.size > 1:
-        return "several"
-    in_coarse = coarse_labels == coarse[0]
-    groups, counts = numpy.unique(labels[in_coarse], return_counts=True)
-    if groups[counts.argmax()] != region:
-        return "isolated"
-    return "whole" if numpy.unique(coarse_labels).size == 1 else "split"
-
-
 def start_results_file(chain_steps, config):
     """
     Start the post-processing file afresh if the chain grew since it began.
@@ -787,8 +761,10 @@ def save_results(main_chain, grouping, rule, results, config):
     Args:
         main_chain(MainChain):    The main chain.
 
-        grouping((array, array)):    The group and the coarse group of each
-            main-chain position (see `walker_groups.find_groups()`).
+        grouping((array, array, [dict], dict)):    The group and the coarse
+            group of each main-chain position, the splits tested and the
+            closest approach of each isolated group (see
+            `walker_groups.find_groups()`).
 
         rule(RegionRule):    Assigns points to regions.
 
@@ -813,8 +789,11 @@ def save_results(main_chain, grouping, rule, results, config):
             "chain_fraction": mass.chain_fraction,
             "large": region in rule.large_regions,
             "draw_batches": target.get_draw_batches(region),
-            "found_by": get_found_by(region, *grouping),
+            "found_by": get_found_by(region, *grouping[:2]),
         }
+        attributes.update(
+            get_found_details(region, attributes["found_by"], grouping)
+        )
         if mass.estimate is not None:
             attributes.update(
                 log_evidence=mass.estimate.log_evidence,
@@ -922,12 +901,12 @@ def main(config, main_chain=None):
         config.thin,
         main_chain.positions.shape[1],
     )
-    labels, coarse_labels, splits, stuck_groups = find_groups(
-        main_chain.positions, main_chain.log_prob, config
-    )
+    # Labels, coarse labels, splits, stuck groups, isolated separations.
+    grouping = find_groups(main_chain.positions, main_chain.log_prob, config)
+    labels = grouping[0]
     move_rates = get_move_rates(main_chain.backend, config.burn_in)
     discarded = find_discarded_groups(labels, move_rates, config).union(
-        stuck_groups
+        grouping[3]
     )
     for group in range(labels.max() + 1):
         here = labels == group
@@ -950,8 +929,8 @@ def main(config, main_chain=None):
     rule = build_region_rule(
         main_chain,
         {
-            "splits": splits,
-            "coarse_labels": coarse_labels,
+            "splits": grouping[2],
+            "coarse_labels": grouping[1],
             "labels": labels,
             "discarded": discarded,
         },
@@ -965,7 +944,7 @@ def main(config, main_chain=None):
     )
     save_results(
         main_chain,
-        (labels, coarse_labels),
+        (*grouping[:3], grouping[4]),
         rule,
         (target, convergence[0], reason),
         config,
