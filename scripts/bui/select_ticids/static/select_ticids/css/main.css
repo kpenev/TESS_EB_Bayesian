@@ -21,6 +21,12 @@ body {
     width: 100%;
 }
 
+/* The decisions and sectors may shrink below the width of all their items
+ * (the sector lists scroll), so the controls on the right stay in view. */
+.navbar > div:not(.nav-controls) {
+    min-width: 0;
+}
+
 .navbar .review-task {
     display: flex;
     flex-direction: column;
