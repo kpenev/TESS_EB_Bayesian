@@ -80,7 +80,7 @@ def get_review_urls(mode, table_name, states):
             name=urlname,
         )
         for urltail, urlname in [
-            ("", ""),
+            ("", f"{table_name}_{mode}"),
             ("<slug:sort_state>/", f"{table_name}_{mode}_index"),
             (
                 "<slug:sort_state>/<int:displayed_ticid>/",

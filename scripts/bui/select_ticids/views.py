@@ -423,6 +423,8 @@ class TICIdSelectorView(View):
             "decisions": tuple(s[1] for s in self.states) + ("skip",),
             "review": self.reviewing,
             "mode": mode,
+            # The review tasks the navbar's drop-down switches between.
+            "review_tasks": ("lightcurve", "prepare", "sampling"),
             "grid": self.grid,
             "images": [],
             "displayed_ticid": displayed_ticid,

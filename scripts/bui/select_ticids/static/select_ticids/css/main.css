@@ -21,6 +21,20 @@ body {
     width: 100%;
 }
 
+.navbar .review-task {
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    flex-shrink: 0;
+    padding: 0 12px;
+    color: white;
+}
+
+.navbar .review-task select {
+    font-size: 1.1em;
+    margin-top: 4px;
+}
+
 .navbar .excluded-data {
     flex-direction: row;
 }

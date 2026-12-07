@@ -15,6 +15,16 @@
     </head>
     <body>
         <div class="navbar">
+            <label class="review-task">Review:
+                <select onchange="window.location.href = this.value;">
+                    {% if mode not in review_tasks %}
+                    <option selected disabled>{{ mode }}</option>
+                    {% endif %}
+                    {% for task in review_tasks %}
+                    <option value="{% url review_table|add:'_'|add:task %}"{% if task == mode %} selected{% endif %}>{{ task }}</option>
+                    {% endfor %}
+                </select>
+            </label>
             <div>
                 {% if displayed_ticid %}
                 <ul>
