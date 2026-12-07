@@ -12,8 +12,8 @@ comments of 2026-12-05):
       reference below choose their samples;
 
     * minus the reference's fraction F_reference(x_q): a sanity check that
-      the release has no bug; it must be within 3 sqrt(q (1 - q) / N) for N
-      released samples.
+      the release has no bug; it must be within 5 sqrt(q (1 - q) / N) for N
+      released samples (5 sigma: TEC-156 comment of 2026-12-06).
 
 * A CDF plot per released parameter: the release's sorted values against
   evenly spaced probabilities, over the reference CDF.
@@ -64,7 +64,7 @@ def get_reference_cdf(region_samples, weights, index):
     return values[order], cumulative / cumulative[-1]
 
 
-def check_quantiles(quantiles, reference, released):
+def check_quantiles(quantiles, reference, released, num_sigma=5.0):
     """
     Return how far the release is from each reviewed quantile.
 
@@ -79,10 +79,14 @@ def check_quantiles(quantiles, reference, released):
         released((array, array)):    The released samples, shape (samples,
             parameters), and their log-probabilities.
 
+        num_sigma(float):    The limit in units of the release's sampling
+            noise: 5 keeps false alarms rare over all the quantiles of all
+            the releases (about 27000 tests; TEC-156 comment of 2026-12-06).
+
     Returns:
         [(str, float, float, float, float)]:    For each quantile: quantity,
         level q, F_release(x_q) - q, F_release(x_q) - F_reference(x_q), and
-        the limit on the latter, 3 sqrt(q (1 - q) / N).
+        the limit on the latter, ``num_sigma`` sqrt(q (1 - q) / N).
     """
 
     region_samples, weights = reference
@@ -107,7 +111,7 @@ def check_quantiles(quantiles, reference, released):
                 level,
                 released_fraction - level,
                 released_fraction - float(reference_fraction),
-                3.0 * numpy.sqrt(level * (1.0 - level) / num_samples),
+                num_sigma * numpy.sqrt(level * (1.0 - level) / num_samples),
             )
         )
     return rows
