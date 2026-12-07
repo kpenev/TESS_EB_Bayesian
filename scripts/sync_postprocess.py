@@ -15,6 +15,7 @@ import sys
 from tempfile import TemporaryDirectory
 
 import h5py
+import numpy
 from sqlalchemy import delete
 
 from bui.db_interface import Session
@@ -146,6 +147,36 @@ def check_postprocess_files(fnames):
     return kept
 
 
+def read_results_attrs(tic_ids):
+    """
+    Return the results attributes of the targets' post-processing files here.
+
+    They identify the results (verdict, chain length, code version and
+    settings): a rerun changes at least the chain length or a setting, while
+    a copy made while a rerun writes the file still holds the old results.
+
+    Args:
+        tic_ids([int]):    The targets.
+
+    Returns:
+        dict:    {TIC: {attribute: value as a list or scalar}} for the
+        targets whose file here is readable and has results.
+    """
+
+    found = {}
+    for tic_id in tic_ids:
+        try:
+            with h5py.File(postprocess.format(tic_id=tic_id), "r") as results:
+                if "stop_reason" in results.attrs:
+                    found[tic_id] = {
+                        name: numpy.asarray(value).tolist()
+                        for name, value in results.attrs.items()
+                    }
+        except OSError:
+            continue
+    return found
+
+
 def record_verdicts(tic_ids, dry_run):
     """
     Fill the verdict columns of postprocess_prsa from the files here.
@@ -213,6 +244,45 @@ def record_verdicts(tic_ids, dry_run):
     return changed
 
 
+def get_new_results(tic_ids, before, fnames, dry_run):
+    """
+    Record the verdicts and return the targets with new results.
+
+    New results are to be reviewed again, even if the review was disabled
+    while they were pending: a file from the host with other results than the
+    copy here had (not one copied while a rerun writes it, which still holds
+    the old results), or a changed verdict (which also catches files
+    post-processed here).
+
+    Args:
+        tic_ids([int]):    The targets.
+
+        before(dict):    The results attributes of their files here before
+            the download (see `read_results_attrs()`).
+
+        fnames([str]):    The names of the post-processing files downloaded
+            and kept (to download, in a dry run).
+
+        dry_run(bool):    Nothing was downloaded: every file to download
+            counts, and verdicts are only compared.
+
+    Returns:
+        set:    The targets with new results.
+    """
+
+    transferred = [
+        tic_id
+        for tic_id in tic_ids
+        if path.basename(postprocess.format(tic_id=tic_id)) in fnames
+    ]
+    after = {} if dry_run else read_results_attrs(transferred)
+    return set(record_verdicts(tic_ids, dry_run)).union(
+        tic_id
+        for tic_id in transferred
+        if dry_run or after.get(tic_id) != before.get(tic_id)
+    )
+
+
 def download_to_postprocess(
     statuses, config, held_back=frozenset(), target_status="postprocess"
 ):
@@ -252,20 +322,14 @@ def download_to_postprocess(
     )
     for fname in missing:
         print(f"   missing on {config.host}: {fname}")
+    before = read_results_attrs(tic_ids)
     # Missing post-processing files are those not post-processed yet.
     results_status, fnames, _ = download_files(
         postprocess, tic_ids, config, "post-processing files"
     )
     if not config.dry_run:
         fnames = check_postprocess_files(fnames)
-    # New results are to be reviewed again, even if the review was disabled
-    # while they were pending: a new file from the host, or a changed verdict
-    # (which also catches files post-processed here).
-    new_results = set(record_verdicts(tic_ids, config.dry_run)).union(
-        tic_id
-        for tic_id in tic_ids
-        if path.basename(postprocess.format(tic_id=tic_id)) in fnames
-    )
+    new_results = get_new_results(tic_ids, before, fnames, config.dry_run)
     print(
         f"Review {'to re-enable' if config.dry_run else 're-enabled'} for the "
         f"new results of {len(new_results)} targets."
