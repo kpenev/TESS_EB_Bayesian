@@ -17,6 +17,9 @@ whose files have all arrived intact (checked against its manifest):
 * its samples file is stored in SAMPLES_DIR, for sampling once approved,
 * a failed preparation sets the target's status to prepare_failed (7); a
   successful one sets a target that had failed back to prepare (2),
+* the record of a failed preparation (``prepare_failed.txt``) is kept for the
+  BUI's prepare page as ``prepare_failed/tess<TIC>.txt`` in the render
+  directories; a successful preparation removes the target's earlier one,
 * its exchange directory is removed (the preparation machine keeps the
   originals in its OUTPUT_DIR).
 
@@ -125,6 +128,16 @@ def install_images(target_dir, tic_id, render_dirs):
         )
 
 
+def install_failure_record(target_dir, tic_id, outcome, record_dir):
+    """Keep a failed preparation's record for the BUI; drop it on success."""
+
+    record = path.join(record_dir, f"tess{tic_id}.txt")
+    if outcome == "failed":
+        shutil.copy(path.join(target_dir, "prepare_failed.txt"), record)
+    elif path.exists(record):
+        remove(record)
+
+
 def merge_cache_rows(rows_fname):
     """Merge a target's exported BLS and SED rows into the cache."""
 
@@ -191,7 +204,7 @@ def main(config):
 
     render_dirs = {
         plot_type: get_render_dir(config.review_table, plot_type)
-        for plot_type in ("prepare_families", "prepare_sed")
+        for plot_type in ("prepare_families", "prepare_sed", "prepare_failed")
     }
     select_table, _ = get_ticid_select_tables(
         config.review_table, must_exist=True
@@ -212,6 +225,12 @@ def main(config):
         if path.exists(samples):
             shutil.copy2(samples, config.samples_dir)
         update_status(select_table, tic_id, manifest["outcome"])
+        install_failure_record(
+            target_dir,
+            tic_id,
+            manifest["outcome"],
+            render_dirs["prepare_failed"],
+        )
         shutil.rmtree(target_dir)
         installed += 1
         _logger.info(

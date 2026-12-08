@@ -79,8 +79,10 @@ write_failure_record() {
         echo "Date: $(date --iso-8601=seconds)"
         echo "Commit: $(git rev-parse --short HEAD 2>/dev/null)"
         if [ -n "${current_log}" ]; then
-            echo "Last 50 lines of ${current_log}:"
-            tail -n 50 "${current_log}"
+            # Enough for the longest tracebacks (the BUI shows the record
+            # scrolled to its end).
+            echo "Last 500 lines of ${current_log}:"
+            tail -n 500 "${current_log}"
         fi
     } > "${failure_record}"
 }
