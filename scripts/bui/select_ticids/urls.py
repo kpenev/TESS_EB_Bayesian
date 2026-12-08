@@ -50,14 +50,20 @@ def get_review_urls(mode, table_name, states):
     elif mode == "prepare":
         # The families (each family's best fit against the data, stacked best
         # first) on the left, the SED grid search corner plot on the right.
+        # Above both, across the page, the record of a failed preparation, if
+        # any (its row is empty otherwise).
         plot_dirs = (
             (
+                get_render_dir(table_name, "prepare_failed"),
+                "1 / 1 / span 1 / span 2",
+            ),
+            (
                 get_render_dir(table_name, "prepare_families"),
-                "1 / 1 / span 1 / span 1",
+                "2 / 1 / span 1 / span 1",
             ),
             (
                 get_render_dir(table_name, "prepare_sed"),
-                "1 / 2 / span 1 / span 1",
+                "2 / 2 / span 1 / span 1",
             ),
         )
     return [
@@ -71,8 +77,12 @@ def get_review_urls(mode, table_name, states):
                 states=states,
                 grid={
                     "columns": "1fr 1fr",
-                    # The sampling page's first row fills the visible area.
-                    "rows": "100% auto" if mode == "sampling" else "1fr",
+                    # The sampling page's first row fills the visible area;
+                    # the prepare page's first row is the failure record.
+                    "rows": {
+                        "sampling": "100% auto",
+                        "prepare": "auto 1fr",
+                    }.get(mode, "1fr"),
                 },
                 default_state="prepare" if mode == "prepare" else "pending",
             ),

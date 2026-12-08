@@ -51,6 +51,28 @@ _SAMPLING_PLOT_MODES = frozenset(
 )
 
 
+def _read_records(plot_dirs, ticid):
+    """
+    Return the given TIC's text records in the plot directories.
+
+    A record is ``tess<TIC>.txt`` (e.g. the record of a failed preparation),
+    shown as text in its directory's grid area.
+
+    Returns:
+        [(str, str)]:    The text and grid area of each record.
+    """
+
+    records = []
+    for dirname, area, *_ in plot_dirs:
+        record_fname = path.join(dirname, f"tess{ticid}.txt")
+        if path.exists(record_fname):
+            with open(
+                record_fname, encoding="utf-8", errors="replace"
+            ) as record:
+                records.append((record.read(), area))
+    return records
+
+
 def _plot_files(plot_dir, ticid):
     """
     Return the given TIC's plots in a render directory, in display order.
@@ -335,10 +357,16 @@ class TICIdSelectorView(View):
                 )
             )
         elif mode == "prepare":
+            # A failed preparation's record lists the target even if it
+            # failed before making any image.
             match_plot = or_(
                 *(
                     RenderedTable.plot == plot_type
-                    for plot_type in ["prepare_families", "prepare_sed"]
+                    for plot_type in [
+                        "prepare_families",
+                        "prepare_sed",
+                        "prepare_failed",
+                    ]
                 )
             )
         else:
@@ -526,6 +554,7 @@ class TICIdSelectorView(View):
                         image_class[0] if image_class else "",
                     )
                 )
+        context["records"] = _read_records(self.plot_dirs, displayed_ticid)
         # The post-processing settings form, next to the error table of the
         # panel with a post-processing summary.
         context["postprocess_form"] = next(
@@ -900,12 +929,18 @@ def apply_and_reprepare(request, ticid, review_table, mode):
     """
 
     changes, data_changed, sed_changed = _apply_pending_changes(request, ticid)
-    plot_types = ("prepare_families", "prepare_sed")
+    # The review images and the record of an earlier failed preparation.
+    plot_types = ("prepare_families", "prepare_sed", "prepare_failed")
     for plot_type in plot_types:
         for plot_fname in _plot_files(
             get_render_dir(review_table, plot_type), ticid
         ):
             remove(plot_fname)
+    failure_record = path.join(
+        get_render_dir(review_table, "prepare_failed"), f"tess{ticid}.txt"
+    )
+    if path.exists(failure_record):
+        remove(failure_record)
 
     if data_changed:
         with CacheSession.begin() as cache:  # pylint: disable=no-member

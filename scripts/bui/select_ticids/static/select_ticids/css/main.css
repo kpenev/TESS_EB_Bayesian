@@ -133,6 +133,19 @@ body {
     height: auto;
 }
 
+/* A text record shown in a grid area (the record of a failed preparation):
+ * at most part of the page high, scrolled on its own, long lines wrapped. */
+.text-record {
+    max-height: 45vh;
+    overflow: auto;
+    margin: 0;
+    padding: 0.5em;
+    background-color: #fff;
+    border-bottom: 2px solid #c00;
+    font-size: 0.85em;
+    white-space: pre-wrap;
+}
+
 .param-summary {
     border-collapse: collapse;
     margin: 0.5em;

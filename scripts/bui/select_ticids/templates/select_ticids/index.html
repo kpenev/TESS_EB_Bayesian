@@ -85,6 +85,17 @@
         <div class="main">
             {% if displayed_ticid %}
             <div class="img-parent" style="grid-template-columns: {{ grid.columns }}; grid-template-rows: {{ grid.rows }};">
+                {% for record in records %}
+                <pre class="text-record" style="grid-area: {{ record.1 }}">{{ record.0 }}</pre>
+                {% endfor %}
+                {% if records %}
+                <script>
+                    // Show the end of each record (where a traceback ends).
+                    for (const record of document.querySelectorAll(".text-record")) {
+                        record.scrollTop = record.scrollHeight;
+                    }
+                </script>
+                {% endif %}
                 {% include "./images.html" with images=images%}
 
             </div>

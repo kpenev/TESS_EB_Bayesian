@@ -245,6 +245,8 @@ def get_ticids(plot_dir):
 
     A TIC's plot is ``tess<TIC>.<ext>``, or several numbered ones
     ``tess<TIC>_<k>.<ext>`` (e.g. one per family); each TIC is returned once.
+    Text files count too (``prepare_failed/tess<TIC>.txt``: the record of a
+    failed preparation).
     """
 
     plot_name_rex = re.compile(
@@ -253,7 +255,7 @@ def get_ticids(plot_dir):
     tics = set()
     for plot_fname in glob(path.join(plot_dir, "*")):
         parsed = plot_name_rex.match(path.basename(plot_fname))
-        if parsed and parsed["ext"] in ("png", "jpg", "jpeg", "pdf"):
+        if parsed and parsed["ext"] in ("png", "jpg", "jpeg", "pdf", "txt"):
             tics.add(int(parsed["tic"]))
     return tics
 
