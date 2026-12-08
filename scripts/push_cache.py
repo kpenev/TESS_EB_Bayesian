@@ -153,32 +153,84 @@ def get_seeded_samples_files(tic_ids):
     return files
 
 
+def get_remote_real_paths(remote_paths, config):
+    """
+    Return the real paths on the host of the given paths, links resolved.
+
+    The paths are absolute or relative to the home directory on the host. All
+    but the last component of each must exist there.
+    """
+
+    real_paths = subprocess.run(
+        [
+            "ssh",
+            config.host,
+            shlex.join(["readlink", "-f", "--", *remote_paths]),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.splitlines()
+    if len(real_paths) != len(remote_paths):
+        raise RuntimeError(
+            f"Resolving {remote_paths!r} on {config.host} gave {real_paths!r}."
+        )
+    return real_paths
+
+
 def push_files(files, local_root, remote_subdir, config, *, extra_args=()):
     """
     Copy files, given relative to a local directory, to the host.
 
     They go to the same relative paths under ``remote_subdir`` of the host's
-    repository. Each file copied is listed (new or replaced). Directories on
-    the host may be links to other directories; rsync follows them
-    (``--keep-dirlinks``).
+    repository. Each file copied is listed (new or replaced). The top-level
+    directories of the files there may be links to other directories: the
+    files are copied into the directories the links point to. rsync itself
+    no longer writes through links on the host, even with --keep-dirlinks
+    (the builds patched in 2026-12 refuse to), so a link further down the
+    paths fails the copy.
     """
 
+    files_by_top_dir = {}
+    for fname in files:
+        top_dir, _, rest = path.normpath(fname).partition("/")
+        if not rest:
+            top_dir, rest = "", fname
+        files_by_top_dir.setdefault(top_dir, []).append(rest)
+    destinations = get_remote_real_paths(
+        [
+            path.normpath(
+                path.join(config.remote_repository, remote_subdir, top_dir)
+            )
+            for top_dir in files_by_top_dir
+        ],
+        config,
+    )
     with TemporaryDirectory() as temp_dir:
         list_fname = path.join(temp_dir, "files.txt")
-        with open(list_fname, "w", encoding="ascii") as list_file:
-            list_file.write("\n".join(files) + "\n")
-        subprocess.run(
-            ["rsync", "-a", "--keep-dirlinks", "--itemize-changes"]
-            + list(extra_args)
-            + (["--dry-run"] if config.dry_run else [])
-            + [
-                f"--files-from={list_fname}",
-                local_root,
-                f"{config.host}:"
-                + path.join(config.remote_repository, remote_subdir),
-            ],
-            check=True,
-        )
+        for (top_dir, top_files), destination in zip(
+            files_by_top_dir.items(), destinations
+        ):
+            with open(list_fname, "w", encoding="ascii") as list_file:
+                list_file.write("\n".join(top_files) + "\n")
+            _logger.info(
+                "Copying %d files from %s to %s:%s",
+                len(top_files),
+                path.join(local_root, top_dir),
+                config.host,
+                destination,
+            )
+            subprocess.run(
+                ["rsync", "-a", "--itemize-changes"]
+                + list(extra_args)
+                + (["--dry-run"] if config.dry_run else [])
+                + [
+                    f"--files-from={list_fname}",
+                    path.join(local_root, top_dir, ""),
+                    f"{config.host}:{destination}/",
+                ],
+                check=True,
+            )
 
 
 def push(config, tic_ids=()):
