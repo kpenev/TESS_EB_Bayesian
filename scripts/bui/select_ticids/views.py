@@ -591,7 +591,12 @@ class TICIdSelectorView(View):
         # False positive
         # pylint: disable=no-member
         with Session.begin() as db_session:
-            if "displayed_ticid" not in kwargs:
+            # A decision stays in the list being reviewed (its URL's state);
+            # reading the TIC's status instead would switch lists when the
+            # same decision arrives twice (a double click), since the first
+            # request already changed that status. Only a jump to a TIC shows
+            # the list of its own status.
+            if "displayed_ticid" not in kwargs or "decision" in kwargs:
                 sort_state_index = self._state_slug_to_ind[kwargs["sort_state"]]
             else:
                 sort_state_index = db_session.scalar(
