@@ -18,6 +18,10 @@ Without TIC IDs it releases every target with status release (8). A target
 at release then gets its rows in the region table (see `region_table`) and
 the status finished (9); a target that fails keeps its status, and the
 others go on (TEC-156 comment of 2026-12-06).
+
+Finally, the release files of finished targets are zipped 100 at a time and
+each zip is uploaded to the draft of the Zenodo record (see
+release_archive.py, TEC-160).
 """
 
 import pickle
@@ -46,6 +50,7 @@ from postprocess import parse_command_line as parse_postprocess_args
 from postprocess_results import read_results
 import paths
 from region_table import get_region_rows, replace_target_rows
+from release_archive import archive_releases
 from release_check import check_quantiles, write_check
 from sample_params import SampleParams, param_units, param_descriptions
 
@@ -106,6 +111,41 @@ def parse_command_line(args=None):
         action="store_true",
         help="Write the release files again even if they are newer than the "
         "samples and post-processing files (they are kept otherwise).",
+    )
+    parser.add_argument(
+        "--batch-fname-pattern",
+        default=paths.release_batch,
+        help="The filename pattern of the zips of release files uploaded to "
+        "Zenodo (see release_archive.py).",
+    )
+    parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=100,
+        help="How many release files each zip holds.",
+    )
+    parser.add_argument(
+        "--partial-batch",
+        action="store_true",
+        help="Also zip and upload the finished targets' release files left "
+        "over once full batches are made (fewer than --batch-size).",
+    )
+    parser.add_argument(
+        "--record-batch",
+        default=None,
+        help="A zip of release files made by hand to record as the next batch "
+        "(its file name must be the next batch's), e.g. release000.zip.",
+    )
+    parser.add_argument(
+        "--zenodo-record",
+        type=int,
+        default=23042526,
+        help="The Zenodo record whose draft gets the zips.",
+    )
+    parser.add_argument(
+        "--zenodo-token-file",
+        default="~/.zenodo_token",
+        help="A file holding a Zenodo API token with scope deposit:write.",
     )
     return parser.parse_args(args)
 
@@ -775,7 +815,10 @@ def main(config):
     """
     Release the targets, continuing past failures; exit 1 if any failed.
 
-    A failed target keeps its status (TEC-156 comment of 2026-12-06).
+    A failed target keeps its status (TEC-156 comment of 2026-12-06). Then the
+    release files of finished targets are zipped in batches and uploaded to
+    Zenodo (see `release_archive.archive_releases()`), after all statuses are
+    set, so a failure there changes none of them (TEC-160).
     """
 
     tic_ids = config.tic_id_list or get_release_targets(config)
@@ -803,6 +846,8 @@ def main(config):
             f"{len(failed)} failed (status unchanged): "
             + " ".join(str(tic_id) for tic_id in failed)
         )
+    archive_releases(config)
+    if failed:
         sys.exit(1)
 
 

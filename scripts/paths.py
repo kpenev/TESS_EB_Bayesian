@@ -50,6 +50,8 @@ postprocess = path.join(
     results_dir, "postprocess", "tess{tic_id:d}_postprocess.h5"
 )
 release = path.join(results_dir, "release", "tess{tic_id:d}.fits")
+# The zips of 100 release files uploaded to Zenodo (TEC-160).
+release_batch = path.join(results_dir, "release", "release{batch:03d}.zip")
 # The check of each release against its post-processing (not public).
 release_check = path.join(results_dir, "release_checks", "tess{tic_id:d}.pdf")
 # One row per post-processing region of each released target (git tracked).
