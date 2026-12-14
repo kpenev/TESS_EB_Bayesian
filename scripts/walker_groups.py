@@ -316,6 +316,47 @@ def _test_split(positions, selected, in_second, log_prob, max_log_mass):
     )
 
 
+def _get_excursions(selected, in_second, split):
+    """
+    Return the positions of a split's half visited only on excursions.
+
+    Of a split walkers do not mix across, with no stuck walkers, a half that
+    is usually empty (a median of 0 walkers present) while the other is not
+    is visited only on brief excursions of walkers of a neighbouring group.
+    If both halves are usually empty, occupancy cannot tell which side the
+    visitors come from, so neither half is taken as excursions (TEC-161
+    comment of 2026-12-14).
+
+    Args:
+        selected(array):    Which positions are in the group split, shape
+            (steps, walkers).
+
+        in_second(array):    Which of them are in the split's second half.
+
+        split(dict):    The split's record (see `_find_coarse_groups()`),
+            with ``mixing``, ``stuck`` and ``occupied``.
+
+    Returns:
+        array or None:    Which positions are in the half visited only on
+        excursions, or None if neither half is.
+    """
+
+    if split["mixing"].mixed or split["stuck"] is not None:
+        return None
+    if min(split["occupied"]) > 0:
+        return None
+    if max(split["occupied"]) == 0:
+        _logger.info(
+            "Split of group %d: both halves are usually empty (median "
+            "walkers present 0 | 0), so neither is recorded as excursions.",
+            split["group"],
+        )
+        return None
+    if split["occupied"][1] == 0:
+        return in_second
+    return selected & ~in_second
+
+
 def _find_coarse_groups(positions, log_prob, config):
     """
     Return the coarse group of every walker position (step 1a of TEC-142).
@@ -364,7 +405,9 @@ def _find_coarse_groups(positions, log_prob, config):
             walkers found at this split and their log mass bound, or None;
             ``mixing``: the `MixingResult`; ``kept``: whether the group was
             split (never if stuck walkers were found or a half is usually
-            empty). Replaying the kept splits
+            empty); ``excursions``: which positions are in a half visited
+            only on excursions, or None (see `_get_excursions()`). Replaying
+            the kept splits
             in order, each classifying the points currently in its group,
             reproduces the labels, except those of walkers found stuck at an
             earlier split (`find_groups()` gives them their own groups).
@@ -416,6 +459,7 @@ def _find_coarse_groups(positions, log_prob, config):
                 and split["stuck"] is None
                 and min(split["occupied"]) > 0
             )
+            split["excursions"] = _get_excursions(selected, in_second, split)
             tested.append(split)
             if split["stuck"] is not None:
                 # The candidate splits were found with the stuck walkers in
@@ -512,15 +556,17 @@ def _find_isolated_walkers(positions, labels, config):
             ``group_min_large_walkers`` and ``seed``).
 
     Returns:
-        (array, [dict]):
-            The group of each position with the new groups added, and for
+        (array, [dict], array):
+            The group of each position with the new groups added; for
             each new group: its index, the coarse group it came from, its
             walkers and their closest approach to the coarse group's other
-            walkers relative to the walkers' spreads.
+            walkers relative to the walkers' spreads; and which positions are
+            excursions (those of the sets only logged).
     """
 
     rng = numpy.random.default_rng(config.seed)
     new_labels = labels.copy()
+    excursions = numpy.zeros(labels.shape, dtype=bool)
     num_groups = labels.max() + 1
     isolated = []
     for coarse_group in range(labels.max() + 1):
@@ -545,6 +591,7 @@ def _find_isolated_walkers(positions, labels, config):
                     coarse_group,
                     stay,
                 )
+                excursions[:, members] |= in_group[:, members]
                 continue
             new_labels[:, members] = numpy.where(
                 in_group[:, members], num_groups, new_labels[:, members]
@@ -558,7 +605,7 @@ def _find_isolated_walkers(positions, labels, config):
                 }
             )
             num_groups += 1
-    return new_labels, isolated
+    return new_labels, isolated, excursions
 
 
 def _describe_outcome(split, thin):
@@ -579,6 +626,20 @@ def _describe_outcome(split, thin):
     return f"mixed after discarding {split['mixing'].discard * thin} steps"
 
 
+def _log_isolated(isolated):
+    """Log the groups step 1b found (see `_find_isolated_walkers()`)."""
+
+    for group in isolated:
+        _logger.info(
+            "Isolated walkers %s of group %d -> group %d (closest approach "
+            "to the group's other walkers %.1f times their spreads).",
+            group["walkers"],
+            group["coarse_group"],
+            group["group"],
+            group["separation"],
+        )
+
+
 def find_groups(positions, log_prob, config):
     """
     Return the group of every walker position, logging how it was found.
@@ -595,14 +656,18 @@ def find_groups(positions, log_prob, config):
             ``thin``).
 
     Returns:
-        (array, array, [dict], [int], dict):
+        (array, array, [dict], [int], dict, array):
             The group of each position, shape (steps, walkers), its coarse
             group (before isolated and stuck walkers got their own groups),
             the record of each split tested (see `_find_coarse_groups()`),
-            the groups of stuck walkers, which are to be discarded, and the
+            the groups of stuck walkers, which are to be discarded, the
             closest approach of each isolated group's walkers to the other
             walkers of their coarse group, relative to the walkers' spreads
-            (see `_find_isolated_walkers()`), by group.
+            (see `_find_isolated_walkers()`), by group, and which positions
+            are excursions: in a 1a half visited only on excursions (see
+            `_get_excursions()`) or in a 1b set only passed through. Their
+            groups are kept here; `regions.build_region_rule()` drops those
+            in small regions (TEC-161).
     """
 
     coarse_labels, splits = _find_coarse_groups(positions, log_prob, config)
@@ -641,16 +706,13 @@ def find_groups(positions, log_prob, config):
     hidden = coarse_labels.copy()
     if stuck_walkers:
         hidden[:, numpy.concatenate(stuck_walkers)] = -1
-    labels, isolated = _find_isolated_walkers(positions, hidden, config)
-    for group in isolated:
-        _logger.info(
-            "Isolated walkers %s of group %d -> group %d (closest approach "
-            "to the group's other walkers %.1f times their spreads).",
-            group["walkers"],
-            group["coarse_group"],
-            group["group"],
-            group["separation"],
-        )
+    labels, isolated, excursions = _find_isolated_walkers(
+        positions, hidden, config
+    )
+    for split in splits:
+        if split["excursions"] is not None:
+            excursions |= split["excursions"]
+    _log_isolated(isolated)
     stuck_groups = []
     for walkers in stuck_walkers:
         stuck_groups.append(int(labels.max()) + 1)
@@ -662,7 +724,11 @@ def find_groups(positions, log_prob, config):
     grouping = _merge_emptied_halves(
         labels, coarse_labels, splits, stuck_groups
     )
-    return (*grouping, _get_separations(isolated, before_merge, grouping[0]))
+    return (
+        *grouping,
+        _get_separations(isolated, before_merge, grouping[0]),
+        excursions,
+    )
 
 
 def _get_separations(isolated, before_merge, labels):

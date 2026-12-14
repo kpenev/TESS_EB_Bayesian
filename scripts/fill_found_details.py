@@ -103,7 +103,9 @@ def get_details(tic_id, postprocess_fname):
             f"steps, its post-processing {provenance['chain_steps']}."
         )
     grouping = find_groups(main_chain.positions, main_chain.log_prob, config)
-    if not numpy.array_equal(grouping[0], stored):
+    # The stored labels are the regions: excursions in small regions were
+    # given to large ones (TEC-161), so only the other positions must match.
+    if not numpy.array_equal(grouping[0][~grouping[5]], stored[~grouping[5]]):
         raise RuntimeError(
             f"TIC {tic_id}: the grouping redone differs from the stored one."
         )

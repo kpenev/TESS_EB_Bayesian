@@ -49,6 +49,10 @@ class RegionRule:
             (group labels), sorted.
 
         leaf_regions(dict):    The large regions each 1a leaf holds, sorted.
+
+        labels(array):    The region of each main-chain position, shape
+            (steps, walkers): the labels the rule was built from, which it
+            reproduces.
     """
 
     def __init__(self, grouping, positions):
@@ -81,6 +85,7 @@ class RegionRule:
         self.large_regions = sorted(
             int(group) for group in grouping["large_groups"]
         )
+        self.labels = grouping["labels"]
         self._splits = [split for split in grouping["splits"] if split["kept"]]
         in_large = numpy.isin(grouping["labels"], grouping["large_groups"])
         pairs = numpy.unique(
@@ -112,7 +117,6 @@ class RegionRule:
                 region_positions,
                 whiten(region_positions),
             )
-        self.small_regions = sorted(self._small_regions)
         for region, (samples, transform) in self._small_regions.items():
             self._search_specs["own", region] = (
                 samples,
@@ -149,6 +153,12 @@ class RegionRule:
             large_owners,
             whiten(large_positions),
         )
+
+    @property
+    def small_regions(self):
+        """The small regions that are not discarded (group labels), sorted."""
+
+        return sorted(self._small_regions)
 
     def get_leaves(self, points):
         """
@@ -204,9 +214,29 @@ class RegionRule:
 
         regions = self._claim_small(points)
         rest = numpy.flatnonzero(regions < 0)
-        leaves = self.get_leaves(points[rest])
+        regions[rest] = self.assign_large(points[rest])
+        return regions
+
+    def assign_large(self, points):
+        """
+        Return the large region of each point, ignoring the small regions.
+
+        The second part of `classify()`: the replayed 1a splits give each
+        point's leaf; a leaf holding one large region gives that region, one
+        holding several the owner of the nearest of their samples, one
+        holding none the owner of the nearest large-group sample.
+
+        Args:
+            points(array):    The points, one per row.
+
+        Returns:
+            array:    The large region (group label) of each point.
+        """
+
+        regions = numpy.empty(points.shape[0], dtype=int)
+        leaves = self.get_leaves(points)
         for leaf in numpy.unique(leaves):
-            here = rest[leaves == leaf]
+            here = leaves == leaf
             large = self.leaf_regions[int(leaf)]
             if len(large) == 1:
                 regions[here] = large[0]
@@ -398,6 +428,66 @@ class RegionRule:
         )
 
 
+def _drop_excursions(rule, labels, dropped, positions):
+    """
+    Put excursion positions in small regions in no region.
+
+    Excursions of walkers living elsewhere into a small region would make
+    disconnected slivers of it, which can trap its confined local chain's
+    walkers (TEC-161). A small region's main-chain positions only define its
+    territory and seed its local chain, so the excursions are dropped from
+    it: they get a group number in no region, like stuck walkers' positions,
+    and the rule divides their space by the other positions (TEC-161
+    comment of 2026-12-14 on dropping excursions).
+
+    Args:
+        rule(RegionRule):    The rule built from the old labels.
+
+        labels(array):    The group of each main-chain position, shape
+            (steps, walkers).
+
+        dropped(array):    Which positions to drop (same shape).
+
+        positions(array):    The main chain's positions, shape (steps,
+            walkers, parameters).
+
+    Returns:
+        (array, dict):    The new labels, and for each large region, the
+        dropped positions rule 2 would have given it (see
+        `RegionRule.assign_large()`) as a fraction of its positions: their
+        mass relative to the region's.
+    """
+
+    new_labels = labels.copy()
+    new_labels[dropped] = labels.max() + 1
+    for region, count in zip(
+        *numpy.unique(labels[dropped], return_counts=True)
+    ):
+        _logger.info(
+            "Region %d: %d excursion positions of walkers living elsewhere "
+            "dropped (TEC-161).",
+            region,
+            count,
+        )
+        if not (new_labels == region).any():
+            _logger.warning(
+                "Region %d had only excursion positions: it is gone.", region
+            )
+    fractions = {}
+    for region, count in zip(
+        *numpy.unique(rule.assign_large(positions[dropped]), return_counts=True)
+    ):
+        fractions[int(region)] = count / (labels == region).sum()
+        _logger.info(
+            "%d of the dropped positions would otherwise belong to large "
+            "region %d: %.3g of its positions.",
+            count,
+            region,
+            fractions[int(region)],
+        )
+    return new_labels, fractions
+
+
 def build_region_rule(main_chain, grouping, config):
     """
     Return the rule assigning points to bridge-sampling regions (step 4).
@@ -407,15 +497,20 @@ def build_region_rule(main_chain, grouping, config):
     Args:
         main_chain(MainChain):    The main chain.
 
-        grouping(dict):    ``splits`` and ``coarse_labels`` from
-            `walker_groups.find_groups()`, ``labels`` (the group of each
+        grouping(dict):    ``splits``, ``coarse_labels`` and ``excursions``
+            from `walker_groups.find_groups()`, ``labels`` (the group of each
             position after 1b) and ``discarded`` (the discarded groups).
 
         config:    The command line configuration
             (``group_min_large_walkers``).
 
     Returns:
-        RegionRule:    The rule.
+        (RegionRule, dict):    The rule, and the dropped excursions' share of
+        each large region's positions (see `_drop_excursions()`). The rule's
+        ``labels`` are the region of each main-chain position: its group,
+        except that excursions in small regions are in no region. Everything
+        after the rule uses these labels; how each region was found is still
+        told by the grouping's own (TEC-161 comments of 2026-12-14).
     """
 
     labels = grouping["labels"]
@@ -428,16 +523,32 @@ def build_region_rule(main_chain, grouping, config):
             large_groups.append(int(group))
         else:
             small_groups.append(int(group))
-    rule = RegionRule(
-        {
-            "splits": grouping["splits"],
-            "coarse_labels": grouping["coarse_labels"],
-            "labels": labels,
-            "large_groups": large_groups,
-            "small_groups": small_groups,
-        },
-        main_chain.positions,
-    )
+
+    def make_rule():
+        """Return the rule for the current labels and small groups."""
+
+        return RegionRule(
+            {
+                "splits": grouping["splits"],
+                "coarse_labels": grouping["coarse_labels"],
+                "labels": labels,
+                "large_groups": large_groups,
+                "small_groups": small_groups,
+            },
+            main_chain.positions,
+        )
+
+    rule = make_rule()
+    dropped = grouping["excursions"] & numpy.isin(labels, small_groups)
+    dropped_fractions = {}
+    if dropped.any():
+        labels, dropped_fractions = _drop_excursions(
+            rule, labels, dropped, main_chain.positions
+        )
+        small_groups = [
+            group for group in small_groups if (labels == group).any()
+        ]
+        rule = make_rule()
     for region in large_groups:
         here = labels == region
         _logger.info(
@@ -460,4 +571,53 @@ def build_region_rule(main_chain, grouping, config):
             here.mean(),
             here.any(axis=0).sum(),
         )
-    return rule
+    return rule, dropped_fractions
+
+
+def check_dropped_mass(dropped_fractions, masses, reason, config):
+    """
+    Return why the run stops, a review if dropped excursions weigh too much.
+
+    Excursions into small regions are dropped (see `build_region_rule()`).
+    Those that would otherwise belong to a large region r are about f_r w_r
+    of the posterior: their share f_r of r's positions times r's weight.
+    Nothing bounds it, so if it is above ``config.max_dropped_mass`` for any
+    large region, the run stops for a review, with its results saved (the
+    local chains ran anyway, so the target can still be declared converged
+    if the dropped part is judged unphysical; TEC-161 comment of 2026-12-14
+    on the dropped mass).
+
+    Args:
+        dropped_fractions(dict):    f_r of each large region with dropped
+            positions.
+
+        masses(dict):    The mass of each region (see
+            `extensions.finish_target()`), with its ``weight``.
+
+        reason(str):    Why the automatic extensions stopped.
+
+        config:    The command line configuration (``max_dropped_mass``).
+
+    Returns:
+        str:    ``reason``, or with the review of the dropped mass added (in
+        place of "converged").
+    """
+
+    reviews = []
+    for region, fraction in sorted(dropped_fractions.items()):
+        dropped_mass = fraction * masses[region].weight
+        _logger.info(
+            "Dropped excursions that would otherwise belong to region %d: "
+            "%.3g of the posterior (limit %g).",
+            region,
+            dropped_mass,
+            config.max_dropped_mass,
+        )
+        if dropped_mass > config.max_dropped_mass:
+            reviews.append(
+                f"review: dropped excursions are {100 * dropped_mass:.2g}% of "
+                f"the posterior in region {region}"
+            )
+    if not reviews:
+        return reason
+    return "; ".join(reviews if reason == "converged" else [reason] + reviews)

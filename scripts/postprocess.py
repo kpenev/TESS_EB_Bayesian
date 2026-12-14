@@ -43,7 +43,7 @@ from postprocess_results import (
     write_parameters,
     write_results,
 )
-from regions import build_region_rule
+from regions import build_region_rule, check_dropped_mass
 from sample_params import SampleParams
 from walker_groups import (
     find_groups,
@@ -200,6 +200,15 @@ def parse_command_line(args=None):
         help="Groups with fewer than --group-min-large-walkers walkers, all "
         "moving less often than this times the median move rate of all "
         "walkers, are discarded as walkers stuck in small holes.",
+    )
+    parser.add_argument(
+        "--max-dropped-mass",
+        type=float,
+        default=0.001,
+        help="Excursions into small regions are dropped (TEC-161). If those "
+        "that would otherwise belong to a large region are more than this "
+        "fraction of the posterior (their share of the region's positions "
+        "times its weight), the run stops for a review.",
     )
     parser.add_argument(
         "--local-chains",
@@ -764,9 +773,12 @@ def save_results(main_chain, grouping, rule, results, config):
         grouping((array, array, [dict], dict)):    The group and the coarse
             group of each main-chain position, the splits tested and the
             closest approach of each isolated group (see
-            `walker_groups.find_groups()`).
+            `walker_groups.find_groups()`). They tell how each region was
+            found.
 
-        rule(RegionRule):    Assigns points to regions.
+        rule(RegionRule):    Assigns points to regions. Its ``labels``, the
+            region of each main-chain position, are the ones stored (see
+            `regions.build_region_rule()`).
 
         results((Target, dict, str)):    The target after its automatic
             extensions, with each region's mass and the error budget, which
@@ -777,7 +789,7 @@ def save_results(main_chain, grouping, rule, results, config):
         config:    The command line configuration.
     """
 
-    labels = grouping[0]
+    labels = rule.labels
     target, groups, reason = results
     regions = {}
     for region in rule.large_regions + rule.small_regions:
@@ -851,7 +863,9 @@ def save_results(main_chain, grouping, rule, results, config):
                     path.dirname(path.dirname(path.abspath(__file__)))
                 ).commit()
             ),
-            "converged": all(row.converged for row in target.budget),
+            # Not if the run stopped for a review the budget does not see
+            # (see `check_dropped_mass()`).
+            "converged": reason == "converged",
             "stop_reason": reason,
             # The review's settings this run used (postprocess_prsa and
             # postprocess_prsa_regions): a rerun is due when they change.
@@ -926,21 +940,28 @@ def main(config, main_chain=None):
         plot_main_chain(main_chain, labels, discarded, config)
     if not config.local_chains:
         return None
-    rule = build_region_rule(
+    rule, dropped_fractions = build_region_rule(
         main_chain,
         {
             "splits": grouping[2],
             "coarse_labels": grouping[1],
             "labels": labels,
             "discarded": discarded,
+            "excursions": grouping[5],
         },
         config,
     )
+    # From here on the labels are the regions: excursions in small regions
+    # given to large ones (TEC-161).
+    labels = rule.labels
     declare_converged(main_chain, labels, rule.small_regions, config)
     small_samples = resolve_small_groups(main_chain, labels, rule, config)[1]
     convergence = test_groups(main_chain, labels, rule.large_regions, config)
     target, reason = finish_target(
         main_chain, (labels, rule), (*convergence, small_samples), config
+    )
+    reason = check_dropped_mass(
+        dropped_fractions, target.masses, reason, config
     )
     save_results(
         main_chain,
