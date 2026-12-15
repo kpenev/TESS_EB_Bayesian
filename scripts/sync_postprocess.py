@@ -7,9 +7,11 @@ starts rendering the review panels in the background.
 """
 
 from datetime import datetime
+from glob import glob
 import os
 from os import path
 import shlex
+import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -23,10 +25,11 @@ from bui.select_ticids.data_model import (
     PostprocessRegionDecision,
     PostprocessSettings,
     clear_skip_review,
+    get_ticid_select_tables,
     status_values,
 )
 from bui.select_ticids.path_util import get_render_dir
-from paths import postprocess, results_dir, samples
+from paths import postprocess, results_dir, samples, stale_archive
 
 scripts_dir = path.dirname(path.abspath(__file__))
 
@@ -283,6 +286,138 @@ def get_new_results(tic_ids, before, fnames, dry_run):
     )
 
 
+_review_plot_types = ("convergence", "corner")
+
+
+def get_review_panels(tic_id, review_table):
+    """Return the files of the target's post-processing review panels."""
+
+    return [
+        fname
+        for plot_type in _review_plot_types
+        for fname in glob(
+            path.join(
+                get_render_dir(review_table, plot_type), f"tess{tic_id}[._]*"
+            )
+        )
+    ]
+
+
+def get_stale_results(tic_ids, held_back, review_table):
+    """
+    Return the targets whose post-processing results here are stale, and why.
+
+    Results are stale if the target is held back (its chain or its
+    post-processing file may still change on the host), or if they are for
+    another chain length than the samples file here. A target without a
+    post-processing file here but with review panels (e.g. a half-written
+    copy of a rerun was removed) is stale too (TEC-162 comment of
+    2026-12-15).
+
+    Args:
+        tic_ids([int]):    The targets to post-process.
+
+        held_back(set):    The targets not downloaded now (see
+            sync_jobs.get_held_back()).
+
+        review_table(str):    The review table whose panels to look for.
+
+    Returns:
+        dict:    Why the results of each stale target are stale, by TIC.
+    """
+
+    stale = {}
+    for tic_id in tic_ids:
+        results_fname = postprocess.format(tic_id=tic_id)
+        if not path.exists(results_fname):
+            if get_review_panels(tic_id, review_table):
+                stale[tic_id] = "no results file here, but review panels"
+            continue
+        if tic_id in held_back:
+            stale[tic_id] = "held back: its files may still change on the host"
+            continue
+        samples_fname = samples.format(tic_id=tic_id)
+        if not path.exists(samples_fname):
+            stale[tic_id] = "no samples file here"
+            continue
+        with h5py.File(results_fname, "r") as results:
+            results_steps = results.attrs.get("chain_steps")
+        with h5py.File(samples_fname, "r") as samples_file:
+            chain_steps = int(samples_file["mcmc"].attrs["iteration"])
+        if results_steps != chain_steps:
+            stale[tic_id] = (
+                f"results for {results_steps} steps, the chain has "
+                f"{chain_steps}"
+            )
+    return stale
+
+
+def archive_stale(tic_ids, held_back, config):
+    """
+    Move stale post-processing results and their panels out of the review.
+
+    The post-processing file (if any) of each target with stale results (see
+    `get_stale_results()`), its convergence and corner panels and the
+    convergence page's parameter summary move to ``paths.stale_archive``
+    (same layout as the results directory; a later copy overwrites an
+    earlier one), and the panels' rows of the rendered table are deleted, so
+    the target is not reviewed on them (the review lists a target to
+    post-process only with a convergence panel). The best-fit panel, drawn
+    from the samples file, is left alone. A later sync that does not hold the
+    target back downloads its results again (TEC-162 comment of 2026-12-14).
+
+    Args:
+        tic_ids([int]):    The targets to post-process.
+
+        held_back(set):    See `get_stale_results()`.
+
+        config:    The command line configuration (``review_table`` and
+            ``dry_run``: only list them).
+
+    Raises:
+        RuntimeError:    If the archive directory does not exist (it is to be
+            a link to a data disk, like the other large result directories).
+    """
+
+    stale = get_stale_results(tic_ids, held_back, config.review_table)
+    print(
+        "Stale post-processing results "
+        f"{'to move' if config.dry_run else 'moved'} to {stale_archive}: "
+        f"{len(stale)} targets."
+    )
+    for tic_id, why in sorted(stale.items()):
+        print(f"   TIC {tic_id}: {why}")
+    if config.dry_run or not stale:
+        return
+    if not path.isdir(stale_archive):
+        raise RuntimeError(
+            f"The stale archive {stale_archive!r} does not exist: make it a "
+            "link to a directory on the data disk."
+        )
+    for tic_id in stale:
+        sources = get_review_panels(tic_id, config.review_table)
+        if path.exists(postprocess.format(tic_id=tic_id)):
+            sources.append(postprocess.format(tic_id=tic_id))
+        for source in sources:
+            destination = path.join(
+                stale_archive, path.relpath(source, results_dir)
+            )
+            os.makedirs(path.dirname(destination), exist_ok=True)
+            shutil.move(source, destination)
+    # pylint: disable=invalid-name
+    _, RenderedTable = get_ticid_select_tables(
+        config.review_table, must_exist=True
+    )
+    # pylint: enable=invalid-name
+    with Session.begin() as session:  # pylint: disable=no-member
+        session.execute(
+            delete(RenderedTable).where(
+                RenderedTable.id.in_(list(stale)),
+                RenderedTable.plot.in_(_review_plot_types),
+            )
+        )
+
+
 def download_to_postprocess(
     statuses, config, held_back=frozenset(), target_status="postprocess"
 ):
@@ -337,6 +472,7 @@ def download_to_postprocess(
     if not config.dry_run:
         for tic_id in sorted(new_results):
             clear_skip_review(tic_id)
+    archive_stale(waiting, held_back, config)
     return samples_status or results_status
 
 

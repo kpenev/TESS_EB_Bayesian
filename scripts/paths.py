@@ -49,6 +49,11 @@ samples_seeded = path.join(
 postprocess = path.join(
     results_dir, "postprocess", "tess{tic_id:d}_postprocess.h5"
 )
+# Where a sync moves the post-processing files and review panels of targets
+# whose results are not for their latest sampling (TEC-162): the layout of
+# results_dir, one copy of each file (a later one overwrites it). Like the
+# other large result directories, a link to a data disk.
+stale_archive = path.join(results_dir, "stale")
 release = path.join(results_dir, "release", "tess{tic_id:d}.fits")
 # The zips of 100 release files uploaded to Zenodo (TEC-160).
 release_batch = path.join(results_dir, "release", "release{batch:03d}.zip")

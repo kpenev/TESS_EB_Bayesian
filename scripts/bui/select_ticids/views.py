@@ -40,6 +40,7 @@ from .data_model import (
     PostprocessRegionDecision,
     PostprocessSettings,
     PrepareRequest,
+    status_values,
 )
 from .path_util import get_render_dir
 from . import plots
@@ -345,16 +346,18 @@ class TICIdSelectorView(View):
             len(self.tablename) + 1 :
         ]
         if mode == "sampling":
+            # A target to post-process is reviewed on its convergence panel:
+            # without one (not post-processed yet, or its stale results moved
+            # away by the sync) it is not listed (TEC-162).
+            to_postprocess = SelectTICIDs.status == status_values["postprocess"]
             match_plot = or_(
-                *(
-                    RenderedTable.plot == plot_type
-                    for plot_type in [
-                        "best",
-                        "convergence",
-                        "corner",
-                        "starting",
-                    ]
-                )
+                and_(to_postprocess, RenderedTable.plot == "convergence"),
+                and_(
+                    ~to_postprocess,
+                    RenderedTable.plot.in_(
+                        ["best", "convergence", "corner", "starting"]
+                    ),
+                ),
             )
         elif mode == "prepare":
             # A failed preparation's record lists the target even if it
