@@ -27,6 +27,10 @@ SOURCE_DIR=~/projects/git/TESS_EB_Bayesian/scripts
 export LAUNCHER_PPN=4
 export LAUNCHER_WORKDIR=$SOURCE_DIR
 export LAUNCHER_JOB_FILE='@@LAUNCHER_CMD@@'
+# Juno's launcher module sets interleaved: tasks are dealt to processes in
+# turn up front, so a long task holds up the ones dealt after it while other
+# processes sit idle. Dynamic hands each free process the next task.
+export LAUNCHER_SCHED=dynamic
 
 export PYTHONPATH=$PYTHONPATH:~/projects/git
 
