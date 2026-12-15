@@ -27,6 +27,9 @@ def truncate(fname, trunc_fname):
     chains_found = []
     with h5py.File(trunc_fname, "r+") as f:
         for chain in f:
+            # Other groups (e.g. family_proposals) stay as copied.
+            if "iteration" not in f[chain].attrs:
+                continue
             chains_found.append(chain)
             iterations = f[chain].attrs["iteration"]
             print(
@@ -46,7 +49,8 @@ def list_chains(fname):
     chains_found = []
     with h5py.File(fname, "r") as f:
         for chain in f:
-            chains_found.append(chain)
+            if "iteration" in f[chain].attrs:
+                chains_found.append(chain)
     return chains_found
 
 
