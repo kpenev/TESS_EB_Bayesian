@@ -24,7 +24,11 @@ from new_sampling import (
 from bui.db_interface import Session
 
 # pylint: enable=import-error
-from bui.select_ticids.data_model import JobGroup, get_ticid_select_tables
+from bui.select_ticids.data_model import (
+    JobGroup,
+    get_ticid_select_tables,
+    status_values,
+)
 
 
 def parse_command_line():
@@ -99,6 +103,15 @@ def parse_command_line():
         help="If passed, jobs are not expected to already contain the correct "
         "number of tics. Instead they should contain no more than that. Extra "
         "TIC IDs will be selected for sampling to fill any missing slots.",
+    )
+    parser.add_argument(
+        "--drop-postprocess",
+        action="store_true",
+        help="Update jobs even if some of their targets are waiting for "
+        "post-processing and its review (status postprocess): they leave "
+        "their job like targets of any other status not to sample. By "
+        "default such jobs are refused, so a target sent back to sampling "
+        "after its review keeps its slot (TEC-163).",
     )
     parser.add_argument(
         "--add-jobs",
@@ -209,6 +222,51 @@ def plan_job(
     ]
 
 
+def check_postprocess(plans, group_id, config):
+    """
+    Refuse to update jobs holding targets that wait for post-processing.
+
+    Such a target (status postprocess) is often sent back to sampling after
+    its review; updating its job now would give its slot to another target
+    (TEC-163). ``--drop-postprocess`` lets them leave their jobs instead.
+
+    Args:
+        plans(dict):    The planned jobs by job ID (see `plan_job()`).
+
+        group_id(int):    The job group.
+
+        config:    The command line configuration.
+
+    Raises:
+        ValueError:    If a planned job holds such a target and
+            ``--drop-postprocess`` was not given.
+    """
+
+    if config.drop_postprocess:
+        return
+    waiting = {
+        job_id: sorted(
+            entry.id
+            for entry in job_entries
+            if entry is not None
+            and entry.status == status_values["postprocess"]
+        )
+        for job_id, (job_entries, _) in plans.items()
+    }
+    waiting = {job_id: tics for job_id, tics in waiting.items() if tics}
+    if waiting:
+        raise ValueError(
+            "Targets waiting for post-processing and its review would leave "
+            "their jobs: "
+            + "; ".join(
+                f"job {group_id}-{job_id}: {tics}"
+                for job_id, tics in sorted(waiting.items())
+            )
+            + ". Review them first, or pass --drop-postprocess. Nothing was "
+            "changed."
+        )
+
+
 def write_job(*, plan, job, make_file, pending, write_suffix):
     """
     Fill a planned job's slots and write its files under temporary names.
@@ -314,6 +372,7 @@ def stage_updates(config, db_session, write_suffix, results):
         for job_id in job_ids
         if config.job_id is None or job_id == config.job_id
     }
+    check_postprocess(plans, job_group.id, config)
     needed = sum(len(to_fill) for _, to_fill in plans.values())
     if needed > len(pending_tics):
         raise ValueError(
@@ -340,13 +399,14 @@ def update_job_group(config, write_suffix=".new"):
     Update the job files for the given group as needed.
 
     The database and the job files stay consistent: every job is planned
-    first, and if there are not enough targets waiting to fill the slots of
-    the targets no longer to be sampled, or a target to add has no prepared
-    samples file (or already a chain), nothing is changed. Otherwise the job
-    files are written under temporary names, the database changes are
-    committed, and only then are the files renamed into place and the added
-    targets' chains started from their prepared walkers. A failure before the
-    commit removes the temporary files.
+    first, and if a job holds a target waiting for post-processing (see
+    `check_postprocess()`), there are not enough targets waiting to fill the
+    slots of the targets no longer to be sampled, or a target to add has no
+    prepared samples file (or already a chain), nothing is changed. Otherwise
+    the job files are written under temporary names, the database changes
+    are committed, and only then are the files renamed into place and the
+    added targets' chains started from their prepared walkers. A failure
+    before the commit removes the temporary files.
 
     Args:
         config:    The command line configuration.
