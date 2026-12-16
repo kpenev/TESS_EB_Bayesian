@@ -11,6 +11,7 @@ import numpy
 from scipy.sparse.csgraph import connected_components
 from sklearn.cluster import KMeans
 
+from split_boundary import in_second_half, place_boundary
 from walker_distances import get_walker_distances
 from walker_mixing import find_start_discard
 
@@ -52,7 +53,7 @@ def _fit_kmeans(standardized, rng, max_iterations):
 
 def _measure_trial(points, kmeans, num_bins):
     """
-    Return a 2-means run's dip, key and smaller half's size, if both exist.
+    Return a 2-means run's dip and key, if both its halves exist.
 
     Args:
         points(array):    The (standardized) points split, one per row.
@@ -62,19 +63,50 @@ def _measure_trial(points, kmeans, num_bins):
         num_bins(int):    See `_get_dip()`.
 
     Returns:
-        dict or None:    ``dip`` (see `_get_dip()`), ``key`` (the same for
-        splits that differ only in which half is the second) and
-        ``smaller`` (the number of points in the smaller half); None if a
+        dict or None:    ``dip`` (see `_get_dip()`) and ``key`` (the same
+        for runs that differ only in which half is the second); None if a
         half is empty.
     """
 
-    sizes = numpy.bincount(kmeans.labels_, minlength=2)
-    if sizes.min() == 0:
+    if numpy.bincount(kmeans.labels_, minlength=2).min() == 0:
         return None
     return {
         "dip": _get_dip(points, kmeans.cluster_centers_, num_bins),
         "key": (kmeans.labels_ == kmeans.labels_[0]).tobytes(),
-        "smaller": sizes.min(),
+    }
+
+
+def _make_split(positions, selected, classifier, dip):
+    """
+    Return the key and the record of the split a classifier defines.
+
+    Args:
+        positions(array):    All walker positions, shape (steps, walkers,
+            parameters).
+
+        selected(array):    Which positions are in the group split, shape
+            (steps, walkers).
+
+        classifier(dict):    See `_bisect()`.
+
+        dip(float):    The density dip of the 2-means run the split comes
+            from.
+
+    Returns:
+        (bytes, dict):    The key (the same for splits that differ only in
+        which half is the second) and the split's entries in the list
+        `_bisect()` returns.
+    """
+
+    second = in_second_half(classifier, positions[selected])
+    in_second = numpy.zeros(selected.shape, dtype=bool)
+    in_second[selected] = second
+    return (second == second[0]).tobytes(), {
+        "in_second": in_second,
+        "dip": dip,
+        "crossing_rate": _count_crossings(selected, in_second)
+        / min(second.sum(), second.size - second.sum()),
+        "classifier": classifier,
     }
 
 
@@ -83,8 +115,11 @@ def _bisect(positions, selected, group, rng, config):
     Return the ways to split a group of walker positions at a density dip.
 
     Each 2-means run (in coordinates standardized to the group) gives a trial
-    split. The distinct ones with a deep enough density dip between their
-    halves are returned. A run that does not converge is dropped (TEC-142
+    split. Those with a deep enough density dip between their halves keep
+    the run's direction, the line joining its centers, but not its boundary:
+    the plane across that line is moved to where walkers cross it least (see
+    `split_boundary.place_boundary()`, TEC-164). The distinct splits that
+    result are returned. A run that does not converge is dropped (TEC-142
     comment of 2026-12-03 on the 2-means iteration limit); if none converges,
     an error is raised.
 
@@ -112,8 +147,11 @@ def _bisect(positions, selected, group, rng, config):
             between the halves per position in the smaller half (normalizing
             keeps lopsided splits, which see few moves only because they cut
             off a thinly visited edge, from being favored); ``classifier``:
-            the fitted ``KMeans`` (``kmeans``) and the ``mean`` and ``scale``
-            that standardize positions for it. Also the lowest dip of all runs
+            the fitted ``KMeans`` (``kmeans``), whose centers give the
+            direction, the ``mean`` and ``scale`` that standardize positions
+            for it, and the boundary's ``offset`` along the line between the
+            centers (see `split_boundary.in_second_half()`). Also the lowest
+            dip of all runs
             (infinity if every run left a half empty).
     """
 
@@ -123,6 +161,9 @@ def _bisect(positions, selected, group, rng, config):
     scale[scale == 0] = 1.0
     points = (points - mean) / scale
     splits = {}
+    # The distinct 2-means runs placed so far: runs that differ can still
+    # give the same split once their boundaries are placed.
+    placed = set()
     lowest_dip = numpy.inf
     converged = 0
     for _ in range(config.group_kmeans_restarts):
@@ -134,17 +175,19 @@ def _bisect(positions, selected, group, rng, config):
         if trial is None:
             continue
         lowest_dip = min(lowest_dip, trial["dip"])
-        if trial["dip"] >= config.group_max_dip or trial["key"] in splits:
+        if trial["dip"] >= config.group_max_dip or trial["key"] in placed:
             continue
-        in_second = numpy.zeros(selected.shape, dtype=bool)
-        in_second[selected] = kmeans.labels_ == 1
-        splits[trial["key"]] = {
-            "in_second": in_second,
-            "dip": trial["dip"],
-            "crossing_rate": _count_crossings(selected, in_second)
-            / trial["smaller"],
-            "classifier": {"kmeans": kmeans, "mean": mean, "scale": scale},
+        placed.add(trial["key"])
+        classifier = {
+            "kmeans": kmeans,
+            "mean": mean,
+            "scale": scale,
+            "offset": place_boundary(points, selected, kmeans.cluster_centers_),
         }
+        # The first run to give a split defines it.
+        splits.setdefault(
+            *_make_split(positions, selected, classifier, trial["dip"])
+        )
     if converged == 0:
         raise RuntimeError(
             f"Group {group}: no 2-means run converged within "
@@ -361,8 +404,10 @@ def _find_coarse_groups(positions, log_prob, config):
     """
     Return the coarse group of every walker position (step 1a of TEC-142).
 
-    Groups are bisected recursively by 2-means. Of the splits where the
-    density dips between the two halves (see `_bisect()`), the first between
+    Groups are bisected recursively by planes: each 2-means run gives a
+    direction, the plane across it goes where walkers cross least. Of the
+    splits where the density dips between the two halves (see `_bisect()`),
+    the first between
     whose halves walkers do not mix (see `walker_mixing.py`) is kept. Trying
     the next split if walkers mix matters: otherwise a split they mix across
     could hide one they do not. A group with no such split is not tried
@@ -682,13 +727,14 @@ def find_groups(positions, log_prob, config):
                 split["stuck"][1],
             )
         _logger.info(
-            "Split of group %d (%d | %d walkers ever): dip %.2f, %.2g "
-            "crossings per position, thinning %d steps, burn-in %.3g steps "
-            "(%.3g in the group per walker), share error %.2g, drift "
-            "%.2g +- %.2g: %s.",
+            "Split of group %d (%d | %d walkers ever): dip %.2f, boundary "
+            "at %.3f of the way between the means, %.2g crossings per "
+            "position, thinning %d steps, burn-in %.3g steps (%.3g in the "
+            "group per walker), share error %.2g, drift %.2g +- %.2g: %s.",
             split["group"],
             *split["walkers"],
             split["dip"],
+            split["classifier"]["offset"],
             split["crossing_rate"],
             split["mixing"].fit.thin * config.thin,
             split["mixing"].fit.get_burn_in() * config.thin,

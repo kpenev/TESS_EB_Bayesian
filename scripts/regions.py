@@ -32,6 +32,7 @@ import logging
 import numpy
 from scipy.spatial import cKDTree
 
+from split_boundary import in_second_half
 from walker_distances import whiten
 from walker_groups import is_large
 
@@ -165,8 +166,8 @@ class RegionRule:
         Return the 1a leaf of each point, by replaying the kept splits.
 
         Each kept split, in the order the splits were made, classifies the
-        points currently in the group it split with its own
-        standardization and ``KMeans.predict()``. For the main chain's
+        points currently in the group it split by the side of its boundary
+        they are on (`split_boundary.in_second_half()`). For the main chain's
         positions this reproduces the 1a labels.
 
         Args:
@@ -181,14 +182,7 @@ class RegionRule:
             selected = numpy.flatnonzero(leaves == split["group"])
             if selected.size == 0:
                 continue
-            classifier = split["classifier"]
-            in_second = (
-                classifier["kmeans"].predict(
-                    (points[selected] - classifier["mean"])
-                    / classifier["scale"]
-                )
-                == 1
-            )
+            in_second = in_second_half(split["classifier"], points[selected])
             leaves[selected[in_second]] = split["new_group"]
         return leaves
 
