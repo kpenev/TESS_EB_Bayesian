@@ -51,32 +51,24 @@ def _fit_kmeans(standardized, rng, max_iterations):
     return kmeans
 
 
-def _measure_trial(points, kmeans, num_bins):
+def _get_run_key(kmeans):
     """
-    Return a 2-means run's dip and key, if both its halves exist.
+    Return what tells 2-means runs apart, if both halves of a run exist.
 
     Args:
-        points(array):    The (standardized) points split, one per row.
-
         kmeans(KMeans):    The run.
 
-        num_bins(int):    See `_get_dip()`.
-
     Returns:
-        dict or None:    ``dip`` (see `_get_dip()`) and ``key`` (the same
-        for runs that differ only in which half is the second); None if a
-        half is empty.
+        bytes or None:    The same for runs that differ only in which half is
+        the second; None if a half is empty.
     """
 
     if numpy.bincount(kmeans.labels_, minlength=2).min() == 0:
         return None
-    return {
-        "dip": _get_dip(points, kmeans.cluster_centers_, num_bins),
-        "key": (kmeans.labels_ == kmeans.labels_[0]).tobytes(),
-    }
+    return (kmeans.labels_ == kmeans.labels_[0]).tobytes()
 
 
-def _make_split(positions, selected, classifier, dip):
+def _make_split(positions, selected, classifier, crossing_ratio):
     """
     Return the key and the record of the split a classifier defines.
 
@@ -89,8 +81,8 @@ def _make_split(positions, selected, classifier, dip):
 
         classifier(dict):    See `_bisect()`.
 
-        dip(float):    The density dip of the 2-means run the split comes
-            from.
+        crossing_ratio(float):    The lowest crossing ratio along its line
+            (see `split_boundary.place_boundary()`).
 
     Returns:
         (bytes, dict):    The key (the same for splits that differ only in
@@ -103,7 +95,7 @@ def _make_split(positions, selected, classifier, dip):
     in_second[selected] = second
     return (second == second[0]).tobytes(), {
         "in_second": in_second,
-        "dip": dip,
+        "crossing_ratio": crossing_ratio,
         "crossing_rate": _count_crossings(selected, in_second)
         / min(second.sum(), second.size - second.sum()),
         "classifier": classifier,
@@ -112,12 +104,12 @@ def _make_split(positions, selected, classifier, dip):
 
 def _bisect(positions, selected, group, rng, config):
     """
-    Return the ways to split a group of walker positions at a density dip.
+    Return the ways to split a group of walker positions at a gap.
 
     Each 2-means run (in coordinates standardized to the group) gives a trial
-    split. Those with a deep enough density dip between their halves keep
-    the run's direction, the line joining its centers, but not its boundary:
-    the plane across that line is moved to where walkers cross it least (see
+    split, of which only the direction is kept, the line joining its centers.
+    If walkers cross some plane across that line rarely enough for a gap, the
+    boundary goes there, otherwise the run is dropped (see
     `split_boundary.place_boundary()`, TEC-164). The distinct splits that
     result are returned. A run that does not converge is dropped (TEC-142
     comment of 2026-12-03 on the 2-means iteration limit); if none converges,
@@ -134,59 +126,62 @@ def _bisect(positions, selected, group, rng, config):
 
         rng(numpy.random.Generator):    Seeds the 2-means runs.
 
-        config:    The command line configuration (``group_max_dip``,
-            ``group_histogram_bins`` and the ``group_kmeans_*`` options).
+        config:    The command line configuration
+            (``group_max_crossing_ratio`` and the ``group_kmeans_*``
+            options).
 
     Returns:
         ([dict], float):
-            The splits, fewest crossings first (not deepest dip, which is only
-            measured along the line between the means, and so may miss a
-            shallower part). Entries: ``in_second``: whether each position is
-            in the second half, shape (steps, walkers); ``dip``: see
-            `_get_dip()`; ``crossing_rate``: the number of walker moves
-            between the halves per position in the smaller half (normalizing
-            keeps lopsided splits, which see few moves only because they cut
-            off a thinly visited edge, from being favored); ``classifier``:
-            the fitted ``KMeans`` (``kmeans``), whose centers give the
-            direction, the ``mean`` and ``scale`` that standardize positions
-            for it, and the boundary's ``offset`` along the line between the
-            centers (see `split_boundary.in_second_half()`). Also the lowest
-            dip of all runs
-            (infinity if every run left a half empty).
+            The splits, fewest crossings first. Entries: ``in_second``:
+            whether each position is in the second half, shape (steps,
+            walkers); ``crossing_ratio``: see `_make_split()`;
+            ``crossing_rate``: the number of walker moves between the halves
+            per position in the smaller half (normalizing keeps lopsided splits,
+            which see few moves only because they cut off a thinly visited edge,
+            from being favored); ``classifier``: the fitted ``KMeans``
+            (``kmeans``), whose centers give the direction, the ``mean`` and
+            ``scale`` that standardize positions for it, and the boundary's
+            ``offset`` along the line between the centers (see
+            `split_boundary.in_second_half()`). Also the lowest crossing ratio
+            of all runs (infinity if every run left a half empty).
     """
 
     points = positions[selected]
-    mean = points.mean(axis=0)
-    scale = points.std(axis=0)
-    scale[scale == 0] = 1.0
-    points = (points - mean) / scale
+    standard = {"mean": points.mean(axis=0), "scale": points.std(axis=0)}
+    standard["scale"][standard["scale"] == 0] = 1.0
+    points = (points - standard["mean"]) / standard["scale"]
     splits = {}
     # The distinct 2-means runs placed so far: runs that differ can still
     # give the same split once their boundaries are placed.
     placed = set()
-    lowest_dip = numpy.inf
+    lowest_ratio = numpy.inf
     converged = 0
     for _ in range(config.group_kmeans_restarts):
         kmeans = _fit_kmeans(points, rng, config.group_kmeans_max_iterations)
         if kmeans is None:
             continue
         converged += 1
-        trial = _measure_trial(points, kmeans, config.group_histogram_bins)
-        if trial is None:
+        key = _get_run_key(kmeans)
+        if key is None or key in placed:
             continue
-        lowest_dip = min(lowest_dip, trial["dip"])
-        if trial["dip"] >= config.group_max_dip or trial["key"] in placed:
+        placed.add(key)
+        offset, crossing_ratio = place_boundary(
+            points,
+            selected,
+            kmeans.cluster_centers_,
+            config.group_max_crossing_ratio,
+        )
+        lowest_ratio = min(lowest_ratio, crossing_ratio)
+        if offset is None:
             continue
-        placed.add(trial["key"])
-        classifier = {
-            "kmeans": kmeans,
-            "mean": mean,
-            "scale": scale,
-            "offset": place_boundary(points, selected, kmeans.cluster_centers_),
-        }
         # The first run to give a split defines it.
         splits.setdefault(
-            *_make_split(positions, selected, classifier, trial["dip"])
+            *_make_split(
+                positions,
+                selected,
+                {"kmeans": kmeans, "offset": offset, **standard},
+                crossing_ratio,
+            )
         )
     if converged == 0:
         raise RuntimeError(
@@ -205,42 +200,8 @@ def _bisect(positions, selected, group, rng, config):
         )
     return (
         sorted(splits.values(), key=lambda split: split["crossing_rate"]),
-        lowest_dip,
+        lowest_ratio,
     )
-
-
-def _get_dip(points, centers, num_bins):
-    """
-    Return how deep the density dips between the two halves of a bisection.
-
-    The points are projected onto the line joining the means of the two
-    halves, scaled so the means are at 0 and 1.
-
-    Args:
-        points(array):    The points split, one per row.
-
-        centers(array):    The means of the two halves.
-
-        num_bins(int):    The number of histogram bins between -0.5 and 1.5.
-
-    Returns:
-        float:    The lowest (3-bin smoothed) histogram count between the
-            peaks of the two halves, divided by the lower peak: near 0 for a
-            gap, near 1 for none.
-    """
-
-    axis = centers[1] - centers[0]
-    counts, edges = numpy.histogram(
-        (points - centers[0]) @ axis / (axis @ axis),
-        bins=num_bins,
-        range=(-0.5, 1.5),
-    )
-    smoothed = numpy.convolve(counts, numpy.ones(3) / 3, mode="same")
-    in_first = 0.5 * (edges[1:] + edges[:-1]) < 0.5
-    first_peak = numpy.argmax(numpy.where(in_first, smoothed, -1.0))
-    second_peak = numpy.argmax(numpy.where(in_first, -1.0, smoothed))
-    lowest = smoothed[first_peak : second_peak + 1].min()
-    return lowest / min(smoothed[first_peak], smoothed[second_peak])
 
 
 def _count_crossings(in_group, in_second):
@@ -405,14 +366,13 @@ def _find_coarse_groups(positions, log_prob, config):
     Return the coarse group of every walker position (step 1a of TEC-142).
 
     Groups are bisected recursively by planes: each 2-means run gives a
-    direction, the plane across it goes where walkers cross least. Of the
-    splits where the density dips between the two halves (see `_bisect()`),
-    the first between
-    whose halves walkers do not mix (see `walker_mixing.py`) is kept. Trying
-    the next split if walkers mix matters: otherwise a split they mix across
-    could hide one they do not. A group with no such split is not tried
-    again, so a group that every 2-means run misses (e.g. the middle one of
-    three in a row, if every run cut through it) is missed here;
+    direction, and the plane across it goes where walkers cross rarely enough
+    for a gap, if there is such a place (see `_bisect()`). Of these splits, the
+    first between whose halves walkers do not mix (see `walker_mixing.py`) is
+    kept. Trying the next split if walkers mix matters: otherwise a split they
+    mix across could hide one they do not. A group with no such split is not
+    tried again, so a group that every 2-means run misses (e.g. the middle one
+    of three in a row, if every run cut through it) is missed here;
     `_find_isolated_walkers()` catches it.
 
     If walkers do not mix across a split, its smaller half's permanent
@@ -469,12 +429,12 @@ def _find_coarse_groups(positions, log_prob, config):
         selected = (labels == group) & ~stuck
         if selected.any(axis=0).sum() < config.group_min_split_walkers:
             continue
-        splits, lowest_dip = _bisect(positions, selected, group, rng, config)
+        splits, lowest_ratio = _bisect(positions, selected, group, rng, config)
         if not splits:
             _logger.info(
-                "Group %d is not split: the lowest density dip is %.2f.",
+                "Group %d is not split: the lowest crossing ratio is %.2f.",
                 group,
-                lowest_dip,
+                lowest_ratio,
             )
         for split in splits:
             in_second = split.pop("in_second")
@@ -727,13 +687,13 @@ def find_groups(positions, log_prob, config):
                 split["stuck"][1],
             )
         _logger.info(
-            "Split of group %d (%d | %d walkers ever): dip %.2f, boundary "
-            "at %.3f of the way between the means, %.2g crossings per "
+            "Split of group %d (%d | %d walkers ever): crossing ratio %.2g, "
+            "boundary at %.3f of the way between the means, %.2g crossings per "
             "position, thinning %d steps, burn-in %.3g steps (%.3g in the "
             "group per walker), share error %.2g, drift %.2g +- %.2g: %s.",
             split["group"],
             *split["walkers"],
-            split["dip"],
+            split["crossing_ratio"],
             split["classifier"]["offset"],
             split["crossing_rate"],
             split["mixing"].fit.thin * config.thin,
@@ -949,17 +909,18 @@ def get_found_details(region, found_by, grouping):
 
     Returns:
         dict:    For the main region of a coarse group from kept splits
-        (``"split"``), ``split_dips`` and ``split_crossing_rates``: the
-        density dip and the crossing rate (walker moves between the halves
-        per position in the smaller half, see `_bisect()`) of each kept split
-        bounding its coarse group (more than one if that group was split
-        again). The mixing test's burn-in is not given: a split is kept
-        because its walkers do not mix, so it never ends. For an isolated
-        set (``"isolated"``), ``closest_approach``: its walkers' closest
-        approach to the other walkers of their coarse group, relative to
-        their spreads (NaN if the coarse group's largest linked set of
-        walkers did not hold most of its positions, so that this region is
-        not the set isolated). Nothing for other regions.
+        (``"split"``), ``split_crossing_ratios`` and
+        ``split_crossing_rates``: the crossing ratio (see
+        `split_boundary.place_boundary()`) and the crossing rate (walker
+        moves between the halves per position in the smaller half, see
+        `_bisect()`) of each kept split bounding its coarse group (more than
+        one if that group was split again). The mixing test's burn-in is not
+        given: a split is kept because its walkers do not mix, so it never ends.
+        For an isolated set (``"isolated"``), ``closest_approach``: its walkers'
+        closest approach to the other walkers of their coarse group, relative to
+        their spreads (NaN if the coarse group's largest linked set of walkers
+        did not hold most of its positions, so that this region is not the set
+        isolated). Nothing for other regions.
     """
 
     labels, coarse_labels, splits, separations = grouping
@@ -974,7 +935,9 @@ def get_found_details(region, found_by, grouping):
         if split["kept"] and coarse in (split["group"], split["new_group"])
     ]
     return {
-        "split_dips": [float(split["dip"]) for split in bounding],
+        "split_crossing_ratios": [
+            float(split["crossing_ratio"]) for split in bounding
+        ],
         "split_crossing_rates": [
             float(split["crossing_rate"]) for split in bounding
         ],
