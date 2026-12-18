@@ -4,6 +4,7 @@
 
 import os
 
+import h5py
 from sqlalchemy import select
 
 from command_line_util import (
@@ -12,6 +13,7 @@ from command_line_util import (
     add_slurm_config,
     tic_per_node,
 )
+from paths import samples as samples_fname
 from new_sampling import (
     check_seeded_samples,
     copy_seeded_samples,
@@ -133,19 +135,29 @@ def parse_command_line():
     return config
 
 
+def get_saved_iterations(tic_id):
+    """Return how many steps a target's chain has (0 if it has no chain)."""
+
+    fname = samples_fname.format(tic_id=tic_id)
+    if not os.path.exists(fname):
+        return 0
+    with h5py.File(fname, "r") as samples_file:
+        return int(samples_file["mcmc"].attrs["iteration"])
+
+
 def get_pending_tics(
     config, SelectTICTable, db_session  # pylint: disable=invalid-name
 ):
     """
-    Return ordered TICs to fill gaps with split by status.
+    Return the targets waiting to be sampled, in the order to fill slots.
+
+    Targets in ``--priority-tic-file`` come first. Otherwise, and within
+    each of the two parts, the targets with the longest chains come first
+    (by the steps saved in their samples files; none counts as 0), then by
+    TIC ID.
 
     Returns:
-        dict:
-            ``"continue"``: TICs for which sampling should continue if it has
-                            already started.
-
-            ``"restart"``: TICs for which sampling should restart (i.e.
-                           likelihood changed).
+        list:    The waiting targets' entries in the review table.
     """
 
     select_pending = select(SelectTICTable).filter_by(
@@ -158,6 +170,12 @@ def get_pending_tics(
             )
         )
     ).all()
+    saved_iterations = {
+        entry.id: get_saved_iterations(entry.id) for entry in pending
+    }
+    pending = sorted(
+        pending, key=lambda entry: (-saved_iterations[entry.id], entry.id)
+    )
 
     if config.priority_tic_file:
         priority_tics = get_priority_tics(config.priority_tic_file)
