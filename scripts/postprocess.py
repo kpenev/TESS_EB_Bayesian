@@ -97,13 +97,15 @@ def parse_command_line(args=None):
         "only makes splits more likely (the safe direction).",
     )
     parser.add_argument(
-        "--group-max-dip",
+        "--group-max-crossing-ratio",
         type=float,
         default=0.2,
-        help="A split is tried only if the density between the two halves, "
-        "along the line joining their means, drops below this fraction of "
-        "the lower of the two peaks. It is kept only if walkers also do not "
-        "mix between the halves (walker_mixing.py).",
+        help="A split is tried only if, somewhere between the means of its two "
+        "halves, walkers cross a plane less often than this fraction of how "
+        "often they cross the center of the larger half, both per position in "
+        "the smaller of the halves the plane leaves (split_boundary.py). It is "
+        "kept only if walkers also do not mix between the halves "
+        "(walker_mixing.py).",
     )
     parser.add_argument(
         "--group-min-split-walkers",
@@ -117,21 +119,13 @@ def parse_command_line(args=None):
         "halves only costs local chains.",
     )
     parser.add_argument(
-        "--group-histogram-bins",
-        type=int,
-        default=50,
-        help="The number of histogram bins for the density dip, spanning "
-        "from half the distance between the two means before the first to "
-        "half of it after the second.",
-    )
-    parser.add_argument(
         "--group-kmeans-restarts",
         type=int,
         default=50,
         help="Each bisection tries this many 2-means runs and keeps the split "
         "with the fewest crossings per position of its smaller half, of those "
-        "with a low enough dip between whose halves walkers do not mix. About "
-        "0.35 s per run per 400 000 positions.",
+        "with a gap (--group-max-crossing-ratio) between whose halves walkers "
+        "do not mix. About 0.35 s per run per 400 000 positions.",
     )
     parser.add_argument(
         "--group-kmeans-max-iterations",
