@@ -10,8 +10,10 @@ L = ``config.convergence_max_error`` and the upper error bounds,
 2. while sigma_F with unlimited draws but the current local chains exceeds
    ``config.extension_local_margin`` L somewhere, extend by one run the local
    chain of the small region with the largest local-chain-reducible term at
-   the worst quantile, then re-bridge it (stop for review at
-   ``config.extension_max_local_steps``);
+   the worst quantile, then re-bridge it; a region at
+   ``config.extension_max_local_steps`` is passed over for the others that
+   need steps, and the target stops for review once none is left (see
+   `_choose_local_region()`);
 3. then, region by region, give the region with the largest draw term at the
    worst quantile enough draws to bring that term, as a standard deviation,
    down to the larger of half the next-largest region's draw term and the
@@ -246,17 +248,76 @@ def _worst(budget, column):
     return max(budget, key=lambda row: getattr(row, column))
 
 
-def _choose_local_region(target, row):
-    """Return the extendable small region with the largest local term."""
+def _choose_local_region(target, config):
+    """
+    Return the small region whose local chain to extend next, and for what.
 
-    candidates = {
+    The quantiles beyond the local-chain margin are tried worst first. At
+    each, the region is the one with the largest local-chain term of those
+    whose chain may still be extended: neither declared converged nor at
+    ``config.extension_max_local_steps``. The other regions do not stop it
+    from being extended, although the target cannot pass before they do: its
+    weight is needed for the review. But a quantile that would be within the
+    margin without their terms is skipped, since then only they need steps.
+
+    Args:
+        target(Target):    The target, bridged and with its budget.
+
+        config:    The command line configuration (``convergence_max_error``,
+            ``extension_local_margin`` and ``extension_max_local_steps``).
+
+    Returns:
+        (int, QuantileBudget) or None:    The region and the quantile it is
+        extended for, or None if no quantile needs a chain that may be
+        extended.
+    """
+
+    limit = config.extension_local_margin * config.convergence_max_error
+    for row in sorted(
+        target.budget, key=lambda row: row.error_unlimited_draws, reverse=True
+    ):
+        terms = {
+            region: parts[1]
+            for region, parts in row.variances.items()
+            if parts[1] > 0
+        }
+        candidates = [
+            region
+            for region in terms
+            if target.is_extendable(region)
+            and target.get_local_steps(region)
+            < config.extension_max_local_steps
+        ]
+        stuck = sum(
+            term for region, term in terms.items() if region not in candidates
+        )
+        if candidates and row.error_unlimited_draws**2 - stuck > limit**2:
+            return max(candidates, key=terms.get), row
+    return None
+
+
+def _describe_stuck_region(target, row, config):
+    """
+    Return what the review is for when no local chain is left to extend.
+
+    That is the region at ``config.extension_max_local_steps`` with the
+    largest local-chain term at a quantile, or if none is, that the chains
+    were declared converged.
+    """
+
+    capped = {
         region: parts[1]
         for region, parts in row.variances.items()
-        if parts[1] > 0 and target.is_extendable(region)
+        if parts[1] > 0
+        and target.is_extendable(region)
+        and target.get_local_steps(region) >= config.extension_max_local_steps
     }
-    if not candidates:
-        return None
-    return max(candidates, key=candidates.get)
+    if not capped:
+        return "review: local chains declared converged"
+    return (
+        f"review: local chain of region {max(capped, key=capped.get)} at its "
+        "cap"
+    )
 
 
 def _get_draw_batches(target, row, config):
@@ -320,14 +381,10 @@ def extend_target(target, config):
             )
         worst = _worst(target.budget, "error_unlimited_draws")
         if worst.error_unlimited_draws > config.extension_local_margin * limit:
-            region = _choose_local_region(target, worst)
-            if region is None:
-                return "review: local chains declared converged"
-            if (
-                target.get_local_steps(region)
-                >= config.extension_max_local_steps
-            ):
-                return f"review: local chain of region {region} at its cap"
+            choice = _choose_local_region(target, config)
+            if choice is None:
+                return _describe_stuck_region(target, worst, config)
+            region, worst = choice
             _logger.info(
                 "Extension: one more run of the local chain of region %d "
                 "(%s %g quantile, %.4f with unlimited draws).",
