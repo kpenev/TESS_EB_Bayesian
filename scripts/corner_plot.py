@@ -127,12 +127,12 @@ def plot_groups(labels, plot_data, ranges, notes, config):
     Save a corner plot of the samples of each group, colored by group.
 
     Each group gets its own color: its samples as points (at most
-    ``config.corner_max_points`` of them; larger and opaque for the main
-    chain's positions in small groups, see `walker_groups.is_large()`, so they
-    stay visible) and histograms each scaled to a maximum of 1 (see
-    `rescale_histograms()`). The samples of a group with a local chain are the
-    local chain's; the main chain's positions in it are small gray points on
-    top (a tenth as many), without histograms. The legend gives each group's
+    ``config.corner_max_points`` of them; slightly larger and less transparent
+    for the main chain's positions in small groups, see
+    `walker_groups.is_large()`) and histograms each scaled to a maximum of 1
+    (see `rescale_histograms()`). The samples of a group with a local chain are
+    the local chain's; the main chain's positions in it are small gray points
+    on top (a tenth as many), without histograms. The legend gives each group's
     fraction of the main chain's positions.
 
     Args:
@@ -167,7 +167,7 @@ def plot_groups(labels, plot_data, ranges, notes, config):
             {"alpha": 0.2, "ms": 1.0}
             if group in plot_data
             or is_large(labels == group, config.group_min_large_walkers)
-            else {"alpha": 1.0, "ms": 3.0}
+            else {"alpha": 0.6, "ms": 1.5}
         )
         # The groups' colors of the review figure (wrap around).
         color = group_colors[group % len(group_colors)]

@@ -139,8 +139,8 @@ def parse_command_line(args=None):
         help="Groups with a median over steps of fewer walkers present than "
         "this cannot be trusted to sample their region (the stretch move "
         "needs at least ndim + 1 = 22 walkers present at once, with some "
-        "margin); they get local chains and are drawn with large, opaque "
-        "markers in the corner plot.",
+        "margin); they get local chains and are drawn with slightly larger "
+        "points in the corner plot.",
     )
     parser.add_argument(
         "--unconverged-log-margin",
