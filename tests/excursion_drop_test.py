@@ -30,11 +30,7 @@ import numpy
 
 from main_chain import MainChain
 from paths import postprocess as postprocess_fname
-from postprocess import (
-    find_discarded_groups,
-    get_move_rates,
-    parse_command_line,
-)
+from postprocess import parse_command_line
 from postprocess_results import read_results
 from regions import build_region_rule
 from sample_params import SampleParams
@@ -87,21 +83,17 @@ def main():
     stored = read_results(
         postprocess_fname.format(tic_id=TIC_ID), main_chain.backend.iteration
     )
-    grouping = find_groups(main_chain.positions, main_chain.log_prob, config)
+    grouping = find_groups(main_chain.positions, config)
     old_labels = grouping[0]
     if not numpy.array_equal(old_labels, numpy.asarray(stored["labels"])):
         sys.exit("The grouping redone differs from the stored one: stopping.")
-    discarded = find_discarded_groups(
-        old_labels, get_move_rates(main_chain.backend, config.burn_in), config
-    ).union(grouping[3])
     rule, dropped_fractions = build_region_rule(
         main_chain,
         {
             "splits": grouping[2],
             "coarse_labels": grouping[1],
             "labels": old_labels,
-            "discarded": discarded,
-            "excursions": grouping[5],
+            "excursions": grouping[4],
         },
         config,
     )

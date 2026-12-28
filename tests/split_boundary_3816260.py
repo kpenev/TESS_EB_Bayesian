@@ -37,8 +37,6 @@ import numpy
 from main_chain import MainChain
 from paths import postprocess as postprocess_fname
 from postprocess import (
-    find_discarded_groups,
-    get_move_rates,
     parse_command_line,
 )
 from postprocess_results import read_results
@@ -79,20 +77,14 @@ def report(name, passed, detail):
 def regroup(main_chain, config):
     """Return the grouping and the region rule, as post-processing makes."""
 
-    grouping = find_groups(main_chain.positions, main_chain.log_prob, config)
-    discarded = find_discarded_groups(
-        grouping[0],
-        get_move_rates(main_chain.backend, config.burn_in),
-        config,
-    ).union(grouping[3])
+    grouping = find_groups(main_chain.positions, config)
     rule = build_region_rule(
         main_chain,
         {
             "splits": grouping[2],
             "coarse_labels": grouping[1],
             "labels": grouping[0],
-            "discarded": discarded,
-            "excursions": grouping[5],
+            "excursions": grouping[4],
         },
         config,
     )[0]

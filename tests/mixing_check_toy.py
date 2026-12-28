@@ -90,15 +90,15 @@ def _simulate(weights, frozen, shape, rng):
 def _run(label, weights, frozen, options, config):
     """Run one scenario and return whether it behaved as expected."""
 
-    positions, log_prob = _simulate(
+    positions = _simulate(
         weights,
         frozen,
         (options.steps, options.walkers),
         numpy.random.default_rng(options.seed),
-    )
+    )[0]
     sides = positions[:, :, 0] > 0
     crossings = (sides[1:] != sides[:-1]).sum(axis=0)
-    coarse_labels, splits = find_groups(positions, log_prob, config)[1:3]
+    coarse_labels, splits = find_groups(positions, config)[1:3]
     kept = [split for split in splits if split["kept"]]
     # Whether a kept split separates the modes: its labels agree with the
     # side of the dip for almost every position.

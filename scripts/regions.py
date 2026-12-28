@@ -2,7 +2,8 @@
 The regions bridge sampling estimates the mass of (step 4 of TEC-142).
 
 The posterior is split into regions, one per large group and one per small
-group that is not discarded, and their masses are estimated separately.
+group, and their masses are estimated separately, except those of small
+regions dropped because they cannot matter (see `negligible_groups.py`).
 Any partition gives the right total, provided one fixed rule assigns every
 point to at most one region, whatever its source: draws from the reference
 densities are classified by `RegionRule`, and so are the local chains'
@@ -39,15 +40,21 @@ from walker_groups import is_large
 _logger = logging.getLogger(__name__)
 
 
-class RegionRule:
+class RegionRule:  # pylint: disable=too-many-instance-attributes
     """
     Assign points to regions.
 
     Attributes:
         large_regions(list):    The large regions (group labels), sorted.
 
-        small_regions(list):    The small regions that are not discarded
+        small_regions(list):    The small regions that are not dropped
             (group labels), sorted.
+
+        dropped_regions(list):    The small regions dropped with
+            `drop_small()`, sorted. The rule still assigns points to them.
+
+        dropped_limit(float):    The most they can weigh together, relative
+            to the heaviest large region (see `negligible_groups.py`).
 
         leaf_regions(dict):    The large regions each 1a leaf holds, sorted.
 
@@ -70,8 +77,8 @@ class RegionRule:
                 `walker_groups.find_groups()`); ``coarse_labels``, the
                 1a leaf of each position, shape (steps, walkers); ``labels``,
                 the group of each position after 1b; ``large_groups`` and
-                ``small_groups``, the labels of the large groups and of the
-                small groups that are not discarded.
+                ``small_groups``, the labels of the large and of the small
+                groups.
 
             positions(array):    The main chain's positions, shape (steps,
                 walkers, parameters).
@@ -86,6 +93,8 @@ class RegionRule:
         self.large_regions = sorted(
             int(group) for group in grouping["large_groups"]
         )
+        self.dropped_regions = []
+        self.dropped_limit = 0.0
         self.labels = grouping["labels"]
         self._splits = [split for split in grouping["splits"] if split["kept"]]
         in_large = numpy.isin(grouping["labels"], grouping["large_groups"])
@@ -157,9 +166,31 @@ class RegionRule:
 
     @property
     def small_regions(self):
-        """The small regions that are not discarded (group labels), sorted."""
+        """The small regions that are not dropped (group labels), sorted."""
 
-        return sorted(self._small_regions)
+        return sorted(set(self._small_regions) - set(self.dropped_regions))
+
+    def drop_small(self, regions, limit):
+        """
+        Drop small regions: their mass is not estimated.
+
+        They keep their part of the parameter space, so the boundaries of the
+        other regions do not change.
+
+        Args:
+            regions([int]):    The regions to drop (group labels).
+
+            limit(float):    See ``dropped_limit``.
+
+        Raises:
+            ValueError:    If one is not a small region.
+        """
+
+        unknown = set(regions) - set(self._small_regions)
+        if unknown:
+            raise ValueError(f"{sorted(unknown)} are not small regions.")
+        self.dropped_regions = sorted(regions)
+        self.dropped_limit = limit
 
     def get_leaves(self, points):
         """
@@ -430,9 +461,9 @@ def _drop_excursions(rule, labels, dropped, positions):
     disconnected slivers of it, which can trap its confined local chain's
     walkers (TEC-161). A small region's main-chain positions only define its
     territory and seed its local chain, so the excursions are dropped from
-    it: they get a group number in no region, like stuck walkers' positions,
-    and the rule divides their space by the other positions (TEC-161
-    comment of 2026-12-14 on dropping excursions).
+    it: they get a group number in no region, and the rule divides their space
+    by the other positions (TEC-161 comment of 2026-12-14 on dropping
+    excursions).
 
     Args:
         rule(RegionRule):    The rule built from the old labels.
@@ -492,8 +523,8 @@ def build_region_rule(main_chain, grouping, config):
         main_chain(MainChain):    The main chain.
 
         grouping(dict):    ``splits``, ``coarse_labels`` and ``excursions``
-            from `walker_groups.find_groups()`, ``labels`` (the group of each
-            position after 1b) and ``discarded`` (the discarded groups).
+            from `walker_groups.find_groups()`, and ``labels`` (the group of
+            each position after 1b).
 
         config:    The command line configuration
             (``group_min_large_walkers``).
@@ -511,8 +542,6 @@ def build_region_rule(main_chain, grouping, config):
     large_groups = []
     small_groups = []
     for group in numpy.unique(labels):
-        if group in grouping["discarded"]:
-            continue
         if is_large(labels == group, config.group_min_large_walkers):
             large_groups.append(int(group))
         else:

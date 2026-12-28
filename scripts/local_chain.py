@@ -1,9 +1,9 @@
 """
 Local chains for small groups of walkers (step 3 of TEC-142).
 
-A small group whose walkers do not barely move (see postprocess.py) gets a
-chain of its own, with stretch moves only, started from its walkers'
-positions and confined to its region by the region rule (TEC-142,
+A small group that might matter (see negligible_groups.py) gets a chain of its
+own, with the main chain's moves (mode hops included), started from its
+walkers' positions and confined to its region by the region rule (TEC-142,
 2026-12-02). Once converged, the local chain's samples follow the posterior
 restricted to the region, for bridge sampling, which sets the region's
 weight. Local chains are saved and resumed: reaching the step limit only
@@ -19,7 +19,6 @@ from os import makedirs, path
 import logging
 
 from emcee import EnsembleSampler, walkers_independent
-from emcee.moves import StretchMove
 import git.repo
 import h5py
 import numpy
@@ -105,6 +104,7 @@ class ConfinedLogProbability:
             pool:    Evaluates ``log_probability`` in parallel (``map()``).
         """
 
+        self.isochrone_interpolation = log_probability.isochrone_interpolation
         self._log_probability = log_probability
         self._in_region = in_region
         self._pool = pool
@@ -141,42 +141,107 @@ class ConfinedLogProbability:
         return self._num_outside / max(self._num_proposals, 1)
 
 
-def get_starting_walkers(positions, num_walkers, rng, jitter=0.1):
+def get_starting_offsets(distinct, widths, num_walkers, rng, **spreads):
     """
-    Return starting walkers drawn from a group's distinct positions.
+    Return the random offsets of starting walkers from a group's positions.
 
-    If the group has fewer distinct positions than walkers, positions are
-    reused with Gaussian jitter of ``jitter`` times their spread in each
-    parameter.
+    A few walkers' positions may not cover every direction, and the stretch
+    move never leaves the directions the walkers cover. So the walkers get
+    offsets of ``unexplored`` along each principal direction in which the
+    positions spread less than that, both in units of ``widths``. If walkers
+    have to share positions, they also get offsets of ``jitter`` times the
+    positions' own spread in the other directions.
 
     Args:
-        positions(array):    The group's positions, one per row.
+        distinct(array):    The group's distinct positions, one per row.
+
+        widths(array):    The large group's width in each parameter.
 
         num_walkers(int):    How many walkers to start.
 
-        rng(numpy.random.Generator):    Chooses the positions and jitter.
+        rng(numpy.random.Generator):    Draws the offsets.
+
+        spreads:    ``unexplored`` (default 1e-3) and ``jitter`` (default
+            0.1).
+
+    Returns:
+        array:    The offsets, one row per walker.
+    """
+
+    unexplored = spreads.get("unexplored", 1e-3)
+    singular, directions = numpy.linalg.svd(
+        (distinct - distinct.mean(axis=0)) / widths, full_matrices=True
+    )[1:]
+    own_spreads = numpy.zeros(distinct.shape[1])
+    own_spreads[: singular.size] = singular / numpy.sqrt(len(distinct))
+    covered = own_spreads >= unexplored
+    _logger.info(
+        "Local chain starts from %d distinct positions, covering %d of %d "
+        "directions.",
+        len(distinct),
+        covered.sum(),
+        covered.size,
+    )
+    jitter = (
+        spreads.get("jitter", 0.1) * own_spreads
+        if len(distinct) < num_walkers
+        else 0.0
+    )
+    return (
+        rng.standard_normal((num_walkers, covered.size))
+        * numpy.where(covered, jitter, unexplored)
+        @ directions
+        * widths
+    )
+
+
+def get_starting_walkers(group, num_walkers, rng, evaluate, max_halvings=30):
+    """
+    Return starting walkers around a group's distinct positions.
+
+    Each walker is at one of the group's positions (a different one each if
+    there are enough), plus a small random offset in the directions these do
+    not cover (see `get_starting_offsets()`). The offset of a walker that
+    ends up outside the region, or where the posterior is zero, is halved
+    until it does not.
+
+    Args:
+        group(dict):    See `run_local_chain()`.
+
+        num_walkers(int):    How many walkers to start.
+
+        rng(numpy.random.Generator):    Chooses the positions and offsets.
+
+        evaluate:    Called with points (one per row), returns the
+            log-probability of each, -inf outside the region.
+
+        max_halvings(int):    Raise an error if a walker is still not in the
+            region after this many.
 
     Returns:
         array:    The starting walkers, one per row.
     """
 
-    distinct = numpy.unique(positions, axis=0)
-    if len(distinct) >= num_walkers:
-        walkers = distinct[
-            rng.choice(len(distinct), num_walkers, replace=False)
-        ]
-    else:
-        scale = distinct.std(axis=0)
-        if (scale == 0).any():
-            raise RuntimeError(
-                f"Only {len(distinct)} distinct positions, not varying in "
-                "every parameter: cannot start a local chain from them."
-            )
-        walkers = distinct[
-            rng.choice(len(distinct), num_walkers)
-        ] + jitter * scale * rng.standard_normal(
-            (num_walkers, distinct.shape[1])
+    distinct = numpy.unique(group["positions"], axis=0)
+    centers = distinct[
+        rng.choice(
+            len(distinct), num_walkers, replace=len(distinct) < num_walkers
         )
+    ]
+    offsets = get_starting_offsets(distinct, group["widths"], num_walkers, rng)
+    pending = numpy.arange(num_walkers)
+    for _ in range(max_halvings):
+        log_prob = numpy.asarray(evaluate(centers[pending] + offsets[pending]))
+        pending = pending[~numpy.isfinite(log_prob)]
+        if pending.size == 0:
+            break
+        offsets[pending] /= 2.0
+    else:
+        raise RuntimeError(
+            f"{pending.size} starting walkers of the local chain are not in "
+            f"the region after halving their offsets {max_halvings} times."
+        )
+    walkers = centers + offsets
     if not walkers_independent(walkers):
         raise RuntimeError(
             "The starting walkers of the local chain are not linearly "
@@ -243,7 +308,7 @@ def find_leak(local_positions, typical_regions):
     return None
 
 
-def start_local_chain(group, log_likelihood, rng, config, extend=False):
+def start_local_chain(group, confined, rng, config, extend=False):
     """
     Return the backend of a group's local chain and its starting walkers.
 
@@ -256,8 +321,8 @@ def start_local_chain(group, log_likelihood, rng, config, extend=False):
     Args:
         group(dict):    See `run_local_chain()`.
 
-        log_likelihood:    The function the main chain sampled (see
-            `MainChain.log_probability`).
+        confined(ConfinedLogProbability):    The posterior restricted to the
+            group's region.
 
         rng(numpy.random.Generator):    Chooses the starting walkers.
 
@@ -285,7 +350,10 @@ def start_local_chain(group, log_likelihood, rng, config, extend=False):
         resume = verdict == "unresolved" or (extend and verdict == "converged")
         return backend, (None if resume else verdict)
     walkers = get_starting_walkers(
-        group["positions"], config.local_chain_walkers, rng
+        group,
+        config.local_chain_walkers,
+        rng,
+        lambda points: [result[0] for result in confined(points)],
     )
     backend.reset(*walkers.shape)
     with h5py.File(group["fname"], "a") as local_file:
@@ -293,7 +361,7 @@ def start_local_chain(group, log_likelihood, rng, config, extend=False):
         chain_group.attrs["TICID"] = config.tic_id
         chain_group.attrs["GitHash"] = _git_hash
         chain_group.attrs["IsochroneInterpolation"] = (
-            log_likelihood.isochrone_interpolation
+            confined.isochrone_interpolation
         )
         chain_group.attrs["Walkers"] = group["walkers"]
         chain_group.attrs["BurnIn"] = config.burn_in
@@ -326,7 +394,9 @@ def run_local_chain(group, in_region, log_likelihood, config, extend=False):
             there ("log_prob"), and where its local chain is: the
             post-processing file ("fname"), the chain's HDF5 group in it
             ("chain_name") and the buffer of its unwritten steps
-            ("unsaved_steps_fname").
+            ("unsaved_steps_fname"); and the emcee moves with their weights
+            ("moves", the main chain's, see `MainChain.get_moves()`) and the
+            large group's width in each parameter ("widths").
 
         in_region:    Called with points (one per row), returns whether each
             is in the group's region.
@@ -354,20 +424,18 @@ def run_local_chain(group, in_region, log_likelihood, config, extend=False):
         check_likelihood(
             log_likelihood, group["positions"], group["log_prob"], pool
         )
-        backend, state = start_local_chain(
-            group, log_likelihood, rng, config, extend
+        confined = ConfinedLogProbability(
+            log_likelihood, in_region, group["positions"].shape[1], pool
         )
+        backend, state = start_local_chain(group, confined, rng, config, extend)
         if isinstance(state, str):
             return state
-        confined = ConfinedLogProbability(
-            log_likelihood, in_region, backend.shape[1], pool
-        )
         sampler = EnsembleSampler(
             *backend.shape,
             confined,
             backend=backend,
             vectorize=True,
-            moves=StretchMove(),
+            moves=group["moves"],
         )
         verdict = "unresolved"
         for _ in range(
@@ -630,6 +698,33 @@ def merge_small_regions(region_samples, labels, config):
     return merged_labels, merged_samples
 
 
+def get_large_widths(positions, rule):
+    """
+    Return the standard deviation of each parameter in the largest region.
+
+    Args:
+        positions(array):    The main chain's positions, shape (steps,
+            walkers, parameters).
+
+        rule(RegionRule):    Its large regions and the labels of the
+            positions.
+
+    Returns:
+        array:    The width in each parameter (1 where it does not vary).
+    """
+
+    sizes = [(rule.labels == region).sum() for region in rule.large_regions]
+    in_largest = rule.labels == rule.large_regions[numpy.argmax(sizes)]
+    widths = numpy.array(
+        [
+            positions[..., parameter][in_largest].std()
+            for parameter in range(positions.shape[-1])
+        ]
+    )
+    widths[widths == 0] = 1.0
+    return widths
+
+
 def run_small_region(main_chain, grouping, region, config, extend=False):
     """
     Run or resume one small region's local chain, and return its samples.
@@ -661,6 +756,8 @@ def run_small_region(main_chain, grouping, region, config, extend=False):
     group_input = get_group_input(
         labels == region, main_chain.positions, main_chain.log_prob, config
     )
+    group_input["moves"] = main_chain.get_moves()
+    group_input["widths"] = get_large_widths(main_chain.positions, rule)
     verdict = run_local_chain(
         group_input,
         lambda points: rule.classify(points) == region,
@@ -688,6 +785,7 @@ def run_small_region(main_chain, grouping, region, config, extend=False):
             "walkers": numpy.broadcast_to(
                 numpy.arange(kept.shape[1]), kept.shape
             ).flatten(),
+            "steps": numpy.repeat(numpy.arange(kept.shape[0]), kept.shape[1]),
         },
         local_chain.iteration,
     )

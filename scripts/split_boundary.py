@@ -47,10 +47,10 @@ def in_second_half(classifier, points):
 
     Args:
         classifier(dict):    The split's ``classifier`` (see
-            `walker_groups._bisect()`): the 2-means run (``kmeans``), whose
-            centers give the direction, the ``mean`` and ``scale`` that
-            standardize points for it, and the boundary's ``offset`` along
-            the line between the centers (see `project()`).
+            `walker_groups._bisect()`): the two ends of the ``line`` across
+            which the boundary is, the ``mean`` and ``scale`` that standardize
+            points for it, and the boundary's ``offset`` along the line (see
+            `project()`).
 
         points(array):    The points, one per row.
 
@@ -61,7 +61,7 @@ def in_second_half(classifier, points):
     return (
         project(
             (points - classifier["mean"]) / classifier["scale"],
-            classifier["kmeans"].cluster_centers_,
+            classifier["line"],
         )
         > classifier["offset"]
     )
