@@ -782,17 +782,24 @@ def check_log_likelihood_consistency(backend, log_likelihood, config):
     _logger.info("Log-likelihood consistency check passed.")
 
 
-def get_moves(config, samples_fname):
+def get_moves(mode_hops, samples_fname):
     """
-    Return the emcee moves (with weights) of the current chain segment.
+    Return the emcee moves (with weights) of a chain, main or local.
 
     The stretch move is used for all but the mode-hop fraction of steps,
-    which use the mode-hop move (both as recorded for the segment, see
-    `get_mode_hops()`). The ``family-mixture`` move proposes from the family
-    proposals saved in the samples file by initial_walkers.py.
+    which use the mode-hop move. The ``family-mixture`` move proposes from
+    the family proposals saved in the samples file by initial_walkers.py.
+
+    Args:
+        mode_hops(dict):    The mode-hop ``move`` and ``fraction`` (see
+            `mode_hops.py`).
+
+        samples_fname(str):    The samples file of the main chain.
+
+    Returns:
+        [(emcee.moves.Move, float)]:    The moves and their weights.
     """
 
-    mode_hops = get_mode_hops(samples_fname, config)
     _logger.info(
         "Mode hops: %s for a fraction %g of steps.",
         mode_hops["move"],
@@ -908,7 +915,9 @@ def main(config):
                 log_likelihood,
                 backend=backend,
                 pool=pool,
-                moves=get_moves(config, backend.filename),
+                moves=get_moves(
+                    get_mode_hops(backend.filename, config), backend.filename
+                ),
             ).run_mcmc(
                 initial_state,
                 nsteps=config.max_mcmc_steps

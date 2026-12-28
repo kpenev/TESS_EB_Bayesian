@@ -50,6 +50,25 @@ def _get_previous_mode_hops(samples_file):
     return _read_mode_hops(previous) or dict(_legacy_mode_hops)
 
 
+def read_mode_hops(samples_fname):
+    """
+    Return the mode-hop settings the current chain segment used.
+
+    Unlike `get_mode_hops()`, the samples file is only read.
+
+    Args:
+        samples_fname(str):    The samples file, with a segment that has taken
+            steps.
+
+    Returns:
+        dict:    The ``move`` and the ``fraction`` (the legacy ones if none
+        are recorded).
+    """
+
+    with h5py.File(samples_fname, "r") as samples_file:
+        return _read_mode_hops(samples_file["mcmc"]) or dict(_legacy_mode_hops)
+
+
 def get_mode_hops(samples_fname, config):
     """
     Return and record the mode-hop settings of the current chain segment.

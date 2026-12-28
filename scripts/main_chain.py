@@ -10,7 +10,8 @@ from functools import cached_property
 
 from hacked_emcee_hdf5_backend import HDFBackend
 from log_likelihood import LogLikelihood
-from mcmc_sampling import get_isochrone_interpolation
+from mcmc_sampling import get_isochrone_interpolation, get_moves
+from mode_hops import read_mode_hops
 
 
 class MainChain:
@@ -48,6 +49,19 @@ class MainChain:
         )
         self.log_prob = self.backend.get_log_prob(
             discard=config.burn_in, thin=config.thin
+        )
+
+    def get_moves(self):
+        """
+        Return the moves (with weights) that sampled the main chain.
+
+        The local chains use the same ones: without the mode hops, the shares
+        of separated parts of a region would stay those of the starting
+        walkers.
+        """
+
+        return get_moves(
+            read_mode_hops(self.backend.filename), self.backend.filename
         )
 
     @cached_property
