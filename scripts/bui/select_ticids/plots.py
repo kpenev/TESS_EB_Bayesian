@@ -34,12 +34,10 @@ from paths import (
     samples as samples_fname_template,
     render_dir as default_render_dir,
 )
+from corner_plot import plot_main_chain
 from exclude_data import exclude_data
 from main_chain import MainChain
-from postprocess import (
-    parse_command_line as parse_postprocess_args,
-    plot_main_chain,
-)
+from postprocess import parse_command_line as parse_postprocess_args
 from postprocess_figure import (
     draw_results,
     get_corner_expressions,
@@ -223,11 +221,13 @@ def maximized(tic_id, fname=None):
 
 def corner(tic_id, fname):
     """
-    Draw the corner plot of the main chain's positions, colored by group.
+    Draw the corner plot of the samples of each group, colored by group.
 
     The groups are those of the target's post-processing (the labels in its
-    post-processing file, with its burn-in, thinning and seed); the positions
-    are read from the samples file (see `postprocess.plot_main_chain()`).
+    post-processing file, with its burn-in, thinning and seed). The samples of
+    a group with a local chain are read from the post-processing file, with
+    the main chain's positions in gray; the others from the samples file (see
+    `corner_plot.plot_main_chain()`).
     Groups that are not regions were discarded. Only rendered to a file; an
     existing plot is kept if drawn after the post-processing file last
     changed.
@@ -244,9 +244,9 @@ def corner(tic_id, fname):
         path.exists(fname)
         and path.getmtime(fname) > path.getmtime(results_fname)
     ):
-        with h5py.File(results_fname, "r") as results:
-            provenance = dict(results.attrs)
-            labels = results["labels"][()]
+        results = read_results(results_fname)
+        provenance = results["provenance"]
+        labels = results["labels"]
         config = parse_postprocess_args(
             [
                 str(tic_id),
@@ -258,6 +258,8 @@ def corner(tic_id, fname):
                 str(provenance["seed"]),
                 "--samples-fname-pattern",
                 samples_fname_template,
+                "--postprocess-fname-pattern",
+                postprocess_fname_template,
                 "--corner-plot-fname",
                 fname,
             ]
@@ -278,10 +280,9 @@ def corner(tic_id, fname):
         plot_main_chain(
             main_chain,
             labels,
-            set(numpy.unique(labels).tolist()).difference(
-                provenance["regions"].tolist()
-            ),
+            set(numpy.unique(labels).tolist()).difference(results["regions"]),
             config,
+            results,
         )
     with open(fname, "rb") as plot_file:
         return b64encode(plot_file.read()).decode("utf-8")

@@ -444,6 +444,31 @@ def _read_region_error_parts(output, provenance, regions):
     return [(row["quantity"].decode(), *row.tolist()[1:]) for row in parts]
 
 
+def get_extra_discards(region_error_parts):
+    """
+    Return the most steps any quantile skipped beyond each region's discard.
+
+    The error budget starts a quantile's samples of a region later than the
+    region's discard if the quantile only settles later. The release needs
+    one set of samples for all quantities, so it starts each region at its
+    latest start (TEC-156 comment of 2026-12-05).
+
+    Args:
+        region_error_parts([tuple]):    The ``quantile_parts`` rows of the
+            results (see `read_results()`): the region
+            third, the extra discard last, in the steps of the region's
+            chain.
+
+    Returns:
+        dict:    The largest extra discard of each region.
+    """
+
+    extra_discards = {}
+    for row in region_error_parts:
+        extra_discards[row[2]] = max(extra_discards.get(row[2], 0), row[-1])
+    return extra_discards
+
+
 def read_results(fname, chain_steps=None):
     """
     Read a target's post-processing results.

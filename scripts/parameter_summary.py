@@ -135,7 +135,7 @@ def get_parameter_summary(main_chain, grouping, results, config):
         max(candidates, key=lambda candidate: candidate[0])[1]
     )
     # Each region from its latest start in the error budget, as the release
-    # (see `prepare_sample_release.get_extra_discards()`).
+    # (see `postprocess_results.get_extra_discards()`).
     discards = {
         label: region.discard
         + max(row.chain_errors[label][3] for row in target.budget)

@@ -47,7 +47,7 @@ from command_line_util import create_parser
 from hacked_emcee_hdf5_backend import HDFBackend
 from mcmc_sampling import get_isochrone_interpolation
 from postprocess import parse_command_line as parse_postprocess_args
-from postprocess_results import read_results
+from postprocess_results import get_extra_discards, read_results
 import paths
 from region_table import get_region_rows, replace_target_rows
 from release_archive import archive_releases
@@ -233,31 +233,6 @@ def get_groups(regions, num_samples):
         }
         for number, (region, attributes, count) in enumerate(kept, start=1)
     ]
-
-
-def get_extra_discards(region_error_parts):
-    """
-    Return the most steps any quantile skipped beyond each region's discard.
-
-    The error budget starts a quantile's samples of a region later than the
-    region's discard if the quantile only settles later. The release needs
-    one set of samples for all quantities, so it starts each region at its
-    latest start (TEC-156 comment of 2026-12-05).
-
-    Args:
-        region_error_parts([tuple]):    The ``quantile_parts`` rows of the
-            results (see `postprocess_results.read_results()`): the region
-            third, the extra discard last, in the steps of the region's
-            chain.
-
-    Returns:
-        dict:    The largest extra discard of each region.
-    """
-
-    extra_discards = {}
-    for row in region_error_parts:
-        extra_discards[row[2]] = max(extra_discards.get(row[2], 0), row[-1])
-    return extra_discards
 
 
 def get_region_samples(

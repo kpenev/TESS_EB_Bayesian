@@ -18,15 +18,11 @@ from os import path, remove
 import logging
 
 from configargparse import ArgumentParser, DefaultsFormatter
-from corner import corner
 import git.repo
 import h5py
-from matplotlib import pyplot
-from matplotlib.lines import Line2D
 import numpy
-import pandas
 
-from chain_analysis import get_chain_expressions
+from corner_plot import plot_main_chain
 from extensions import finish_target, get_pessimistic_weight
 from group_convergence import test_groups
 from local_chain import (
@@ -37,14 +33,12 @@ from local_chain import (
 from main_chain import MainChain
 from parameter_summary import get_parameter_summary
 from paths import postprocess as postprocess_fname, samples as samples_fname
-from postprocess_figure import group_colors
 from postprocess_results import (
     get_error_parts,
     write_parameters,
     write_results,
 )
 from regions import build_region_rule, check_dropped_mass
-from sample_params import SampleParams
 from walker_groups import (
     find_groups,
     get_found_by,
@@ -398,8 +392,8 @@ def parse_command_line(args=None):
         "--corner-max-points",
         type=int,
         default=20000,
-        help="Draw at most this many points of each group in the corner "
-        "plot (chosen at random), so small groups stay visible.",
+        help="Draw at most this many points of each group from each chain in "
+        "the corner plot (chosen at random), so small groups stay visible.",
     )
     config = parser.parse_args(args)
     for name in ("extension_main_margin", "extension_local_margin"):
@@ -482,182 +476,6 @@ def find_discarded_groups(labels, move_rates, config):
         ):
             discarded.add(group)
     return discarded
-
-
-def get_plot_ranges(plot_data, ranges):
-    """
-    Return explicit plot ranges, shared by all groups.
-
-    Args:
-        plot_data(pandas.DataFrame):    The quantities to plot (one column
-            each) at every position.
-
-        ranges([float or (float, float)]):    The range of each column, as
-            `chain_analysis.get_chain_expressions()` returns them: (min, max)
-            or the fraction of the values to include (centered quantiles).
-
-    Returns:
-        [(float, float)]:    The (min, max) of each column.
-    """
-
-    result = []
-    for column, column_range in zip(plot_data.columns, ranges):
-        if numpy.ndim(column_range) == 0:
-            values = plot_data[column].to_numpy()
-            low, high = numpy.quantile(
-                values[numpy.isfinite(values)],
-                [0.5 - 0.5 * column_range, 0.5 + 0.5 * column_range],
-            )
-        else:
-            low, high = column_range
-        if low == high:
-            low, high = low - 0.5, high + 0.5
-        result.append((low, high))
-    return result
-
-
-def rescale_histograms(figure, num_columns):
-    """
-    Scale every group's histogram in a corner plot to a maximum of 1.
-
-    So small groups stay visible next to large ones (their fractions are in
-    the legend). This also undoes corner fixing the histograms' y ranges to
-    the group drawn last.
-
-    Args:
-        figure:    The corner plot.
-
-        num_columns(int):    The number of quantities plotted.
-    """
-
-    for axis in numpy.diag(
-        numpy.array(figure.axes).reshape(num_columns, num_columns)
-    ):
-        for patch in axis.patches:
-            vertices = patch.get_xy()
-            if vertices[:, 1].max() > 0:
-                vertices[:, 1] /= vertices[:, 1].max()
-                patch.set_xy(vertices)
-        axis.set_ylim(0, 1.1)
-
-
-def plot_groups(labels, plot_data, ranges, discarded, config):
-    """
-    Save a corner plot of the walker positions, colored by group.
-
-    Each group gets its own color: its positions as points (at most
-    ``config.corner_max_points`` of them; larger and opaque for small groups,
-    see `walker_groups.is_large()`, so they stay visible) and histograms each
-    scaled to a maximum of 1 (see
-    `rescale_histograms()`); the legend gives each group's fraction of all
-    positions and marks discarded groups.
-
-    Args:
-        labels(array):    The group of each position, shape (steps,
-            walkers).
-
-        plot_data(pandas.DataFrame):    The quantities to plot at each
-            position, in the order of ``labels.flatten()``.
-
-        ranges:    The range of each column (see `get_plot_ranges()`).
-
-        discarded(set):    The discarded groups (see
-            `find_discarded_groups()`).
-
-        config:    The command line configuration (``corner_plot_fname``,
-            ``corner_max_points``, ``group_min_large_walkers``, ``seed`` and
-            ``tic_id``).
-    """
-
-    flat_labels = labels.flatten()
-    rng = numpy.random.default_rng(config.seed)
-    plot_ranges = get_plot_ranges(plot_data, ranges)
-    figure = None
-    legend_handles = []
-    for group in range(flat_labels.max() + 1):
-        indices = numpy.flatnonzero(flat_labels == group)
-        fraction = indices.size / flat_labels.size
-        num_walkers = (labels == group).any(axis=0).sum()
-        if indices.size > config.corner_max_points:
-            indices = rng.choice(
-                indices, config.corner_max_points, replace=False
-            )
-        # corner refuses fewer samples than dimensions; repeated positions
-        # (weighted down accordingly) leave the plot unchanged.
-        if indices.size <= len(plot_data.columns):
-            indices = numpy.tile(
-                indices, len(plot_data.columns) // indices.size + 1
-            )
-        # The groups' colors of the review figure (wrap around).
-        color = group_colors[group % len(group_colors)]
-        figure = corner(
-            plot_data.iloc[indices].to_numpy(),
-            fig=figure,
-            range=plot_ranges,
-            weights=numpy.full(indices.size, fraction / indices.size),
-            color=color,
-            labels=list(plot_data.columns),
-            plot_density=False,
-            # Keeps the axis labels clear of the (rotated) tick labels.
-            labelpad=0.3,
-            max_n_ticks=4,
-            plot_contours=False,
-            data_kwargs=(
-                {"alpha": 0.2, "ms": 1.0}
-                if is_large(labels == group, config.group_min_large_walkers)
-                else {"alpha": 1.0, "ms": 3.0}
-            ),
-            hist_kwargs={"color": color},
-        )
-        legend_handles.append(
-            Line2D(
-                [],
-                [],
-                color=color,
-                label=f"group {group}: {fraction:.3f} of positions, "
-                f"{num_walkers} walkers"
-                + (" (discarded)" if group in discarded else ""),
-            )
-        )
-    rescale_histograms(figure, len(plot_data.columns))
-    # Wider gaps than corner's (every call resets them): tick labels of
-    # neighbouring panels do not overlap, and the axis labels moved out by
-    # labelpad fit in the margins.
-    figure.subplots_adjust(left=0.12, bottom=0.12, wspace=0.15, hspace=0.15)
-    figure.legend(handles=legend_handles, loc="upper right")
-    pyplot.savefig(config.corner_plot_fname.format(tic_id=config.tic_id))
-    pyplot.close(figure)
-
-
-def plot_main_chain(main_chain, labels, discarded, config):
-    """
-    Make the corner plot of the main chain's positions, colored by group.
-
-    Args:
-        main_chain(MainChain):    The main chain.
-
-        labels(array):    The group of each position, shape (steps,
-            walkers).
-
-        discarded(set):    The discarded groups.
-
-        config:    The command line configuration (see `plot_groups()`).
-    """
-
-    blobs = main_chain.backend.get_blobs(
-        discard=config.burn_in, thin=config.thin
-    )
-    log_prob = main_chain.log_prob.flatten()
-    plot_data = pandas.DataFrame(
-        blobs.reshape(-1, blobs.shape[-1]), columns=SampleParams._fields
-    )
-    plot_data.insert(
-        0, "logprob", log_prob - log_prob[numpy.isfinite(log_prob)].min()
-    )
-    plot_data, ranges = get_chain_expressions(
-        plot_data, config.chain_expression
-    )
-    plot_groups(labels, plot_data, ranges, discarded, config)
 
 
 def start_results_file(chain_steps, config):
