@@ -1,8 +1,11 @@
 """
 Stage C of TEC-142: a target's error budget and its automatic extensions.
 
-The design is in the TEC-142 comments of 2026-12-03 on the extensions: with
-L = ``config.convergence_max_error`` and the upper error bounds,
+A target with a region whose bridge failed (too few useful draws whatever the
+number of components, see `bridge_sampling.has_failed()`) goes to review at
+once, since its weights mean nothing. Otherwise (TEC-142 comments of
+2026-12-03 on the extensions), with L = ``config.convergence_max_error`` and
+the upper error bounds,
 
 1. if sigma_F with unlimited draws and local-chain steps exceeds
    ``config.extension_main_margin`` L at some quantile, only more main-chain
@@ -28,6 +31,7 @@ from math import ceil
 
 import numpy
 
+from bridge_sampling import get_useful_draws, has_failed
 from error_budget import RegionSamples, get_budget, log_budget
 from local_chain import (
     get_backend,
@@ -161,6 +165,15 @@ class Target:
             self._main_chain.log_prob,
             self._config,
         )
+
+    def get_failed_regions(self):
+        """Return the regions whose bridge failed (see `has_failed()`)."""
+
+        return [
+            region
+            for region, mass in self.masses.items()
+            if has_failed(mass.estimate, self._config)
+        ]
 
     def get_local_steps(self, region):
         """Return the number of steps of a small region's local chain."""
@@ -320,6 +333,20 @@ def _describe_stuck_region(target, row, config):
     )
 
 
+def _describe_failed_regions(target, failed, config):
+    """Return what the review is for when the bridges of regions failed."""
+
+    return "review: bridge failed: " + ", ".join(
+        f"region {region} has "
+        + " and ".join(
+            f"{get_useful_draws(half):.1f}"
+            for half, _ in target.masses[region].estimate.halves
+        )
+        + f" useful draws (needs {config.bridge_min_useful_draws:g})"
+        for region in failed
+    )
+
+
 def _get_draw_batches(target, row, config):
     """
     Return the region to give draws to at a quantile, and its new batches.
@@ -371,7 +398,12 @@ def extend_target(target, config):
     """
 
     limit = config.convergence_max_error
-    while not all(row.converged for row in target.budget):
+    while True:
+        failed = target.get_failed_regions()
+        if failed:
+            return _describe_failed_regions(target, failed, config)
+        if all(row.converged for row in target.budget):
+            return "converged"
         worst = _worst(target.budget, "error_unlimited")
         if worst.error_unlimited > config.extension_main_margin * limit:
             return (
@@ -409,7 +441,6 @@ def extend_target(target, config):
             worst.error_upper,
         )
         target.add_draws(region, batches)
-    return "converged"
 
 
 def finish_target(main_chain, grouping, convergence, config):

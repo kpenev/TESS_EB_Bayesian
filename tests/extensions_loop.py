@@ -97,6 +97,11 @@ class _MockTarget:
 
         return self._batches[region]
 
+    def get_failed_regions(self):
+        """Return the regions whose bridge failed: none."""
+
+        return []
+
     def get_local_steps(self, region):
         """Return a small region's local-chain steps."""
 

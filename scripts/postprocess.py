@@ -22,6 +22,7 @@ import git.repo
 import h5py
 import numpy
 
+from bridge_sampling import get_useful_draws
 from corner_plot import plot_main_chain
 from extensions import finish_target, get_pessimistic_weight
 from group_convergence import test_groups
@@ -243,6 +244,14 @@ def parse_command_line(args=None):
         "of at most this many components (step 4).",
     )
     parser.add_argument(
+        "--bridge-samples-per-parameter",
+        type=float,
+        default=10.0,
+        help="Mixtures need at least this many distinct positions per "
+        "parameter of each component (252 parameters each in 21-D), which "
+        "caps the number of components.",
+    )
+    parser.add_argument(
         "--bridge-mixture-inits",
         type=int,
         default=5,
@@ -256,26 +265,20 @@ def parse_command_line(args=None):
         "iterations.",
     )
     parser.add_argument(
-        "--bridge-samples-per-parameter",
-        type=float,
-        default=10.0,
-        help="Mixtures need at least this many effective samples per "
-        "parameter of each component (252 parameters each in 21-D), which "
-        "caps the number of components.",
-    )
-    parser.add_argument(
-        "--bridge-noise-factor",
-        type=float,
-        default=2.0,
-        help="The mixture used has the fewest components whose held-out score "
-        "is within this many standard errors of the best one's.",
-    )
-    parser.add_argument(
         "--bridge-draws",
         type=int,
         default=5000,
         help="Draws from each cross-fitted reference density (two per "
         "region), each costing one likelihood evaluation.",
+    )
+    parser.add_argument(
+        "--bridge-min-useful-draws",
+        type=float,
+        default=10.0,
+        help="A half of a region's bridge resting on fewer useful draws than "
+        "this (one over the square of the relative error from the draws) is "
+        "repeated with more mixture components. If that does not help, the "
+        "region's weight has failed and the target goes to review.",
     )
     parser.add_argument(
         "--convergence-quantiles",
@@ -623,6 +626,12 @@ def save_results(main_chain, grouping, rule, results, config):
                 log_evidence=mass.estimate.log_evidence,
                 error_lower=mass.estimate.error_lower,
                 error_upper=mass.estimate.error_upper,
+                useful_draws=[
+                    get_useful_draws(half) for half, _ in mass.estimate.halves
+                ],
+                num_components=[
+                    components for _, components in mass.estimate.halves
+                ],
                 **get_error_parts(mass.estimate),
             )
         if region in groups:

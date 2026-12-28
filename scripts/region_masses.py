@@ -121,15 +121,17 @@ def get_chain_region(main_chain, labels, region, discard):
 
     Returns:
         dict:    One row per sample of "positions", "log_prob" (as the
-            chain stored it) and "walkers".
+            chain stored it), "walkers" and "steps" (thinned).
     """
 
     in_region = labels == region
     in_region[:discard] = False
+    steps, walkers = numpy.nonzero(in_region)
     return {
         "positions": main_chain.positions[in_region],
         "log_prob": main_chain.log_prob[in_region],
-        "walkers": numpy.nonzero(in_region)[1],
+        "walkers": walkers,
+        "steps": steps,
     }
 
 
@@ -320,9 +322,9 @@ def estimate_region_masses(
 
     A large region's samples are the main-chain positions with its label
     after its start discard (TEC-142 comment of 2026-12-02 on the discards); a
-    small region's are its confined local chain's kept samples. The stuck
-    walkers of small regions and the discarded groups are samples of no
-    region. A target with a single region needs no bridge: its weight is 1.
+    small region's are its confined local chain's kept samples. The dropped
+    small groups are samples of no region. A target with a single region needs
+    no bridge: its weight is 1.
 
     Args:
         main_chain(MainChain):    The main chain and the function it

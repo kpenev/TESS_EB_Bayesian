@@ -539,8 +539,8 @@ def pool_samples(samples):
     Return the samples of several regions as one region's.
 
     Args:
-        samples([dict]):    Each region's samples: "positions", "log_prob"
-            and "walkers", one row per sample.
+        samples([dict]):    Each region's samples: "positions", "log_prob",
+            "walkers" and "steps", one row per sample.
 
     Returns:
         dict:    The same keys, concatenated, with the walkers of each region
@@ -557,6 +557,7 @@ def pool_samples(samples):
         "log_prob": numpy.concatenate(
             [region["log_prob"] for region in samples]
         ),
+        "steps": numpy.concatenate([region["steps"] for region in samples]),
         "walkers": numpy.concatenate(
             [
                 region["walkers"] + offset
@@ -652,8 +653,8 @@ def run_small_region(main_chain, grouping, region, config, extend=False):
             The local chain's verdict; the region's samples, the chain's
             steps after its stored discard, in the form bridge sampling
             takes them (see `bridge_sampling.cross_fit_log_evidence()`): one
-            row per sample of "positions", "log_prob" and "walkers" (the
-            local chain's); and the chain's total number of steps.
+            row per sample of "positions", "log_prob", "walkers" and "steps"
+            (the local chain's); and the chain's total number of steps.
     """
 
     labels, rule = grouping
@@ -729,7 +730,8 @@ def resolve_small_groups(main_chain, labels, rule, config):
             chain's steps after the stored discard, in the form bridge
             sampling takes them (see
             `bridge_sampling.cross_fit_log_evidence()`): one row per sample
-            of "positions", "log_prob" and "walkers" (the local chain's).
+            of "positions", "log_prob", "walkers" and "steps" (the local
+            chain's).
     """
 
     verdicts = {}
