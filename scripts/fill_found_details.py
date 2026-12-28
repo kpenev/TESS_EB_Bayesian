@@ -23,6 +23,7 @@ from main_chain import MainChain
 import paths
 from postprocess import parse_command_line as parse_postprocess_args
 from region_table import read_table, write_table
+from slow_directions import get_window
 from walker_groups import find_groups, get_found_by, get_found_details
 
 _logger = logging.getLogger(__name__)
@@ -102,10 +103,13 @@ def get_details(tic_id, postprocess_fname):
             f"TIC {tic_id}: the chain has {main_chain.backend.iteration} "
             f"steps, its post-processing {provenance['chain_steps']}."
         )
-    grouping = find_groups(main_chain.positions, config)
+    window = get_window(main_chain.positions, config.thin)
+    grouping = find_groups(main_chain.positions[-window:], config)
     # The stored labels are the regions: excursions in small regions were
     # given to large ones (TEC-161), so only the other positions must match.
-    if not numpy.array_equal(grouping[0][~grouping[4]], stored[~grouping[4]]):
+    if not numpy.array_equal(
+        grouping[0][~grouping[4]], stored[-window:][~grouping[4]]
+    ):
         raise RuntimeError(
             f"TIC {tic_id}: the grouping redone differs from the stored one."
         )

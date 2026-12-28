@@ -9,7 +9,12 @@ walkers stay on their sides of a gap, the direction across it stays correlated
 at any lag, however large or small the sides are and whatever their shapes.
 """
 
+import logging
+
 import numpy
+from scipy.linalg import eigh
+
+_logger = logging.getLogger(__name__)
 
 
 def _get_covariances(points, pairs, block_size=100000):
@@ -94,6 +99,95 @@ def get_slow_directions(points, selected, min_eigenvalue=1e-10):
             direction * numpy.sign(direction[numpy.abs(direction).argmax()])
         )
     return directions
+
+
+def get_correlation_time(positions, lag, max_steps=7000):
+    """
+    Return the correlation time of the walkers' slowest direction.
+
+    Each walker's own mean is subtracted from its positions, so this measures
+    how fast walkers explore the group they are in: walkers that stay in
+    different groups do not make it longer, and no splitting is needed first.
+
+    Args:
+        positions(array):    The walker positions after the burn-in, shape
+            (steps, walkers, parameters).
+
+        lag(int):    The number of steps between the positions compared. The
+            correlation is taken to decay exponentially.
+
+        max_steps(int):    Only every k-th step is used, with the smallest k
+            leaving at most about this many.
+
+    Returns:
+        float:    The correlation time in steps; infinity if the positions
+        are too few to compare any that far apart.
+
+    Raises:
+        ValueError:    If positions a lag apart are not correlated: the
+            correlation time is then too short to measure at this lag.
+    """
+
+    stride = max(1, positions.shape[0] // max_steps)
+    lag = max(1, round(lag / stride))
+    if positions.shape[0] <= 2 * lag * stride:
+        return numpy.inf
+    residuals = numpy.array(positions[::stride], dtype=float)
+    residuals -= residuals.mean(axis=0)
+    num_parameters = residuals.shape[-1]
+    residuals /= residuals.reshape(-1, num_parameters).std(axis=0)
+    early = residuals[:-lag].reshape(-1, num_parameters)
+    late = residuals[lag:].reshape(-1, num_parameters)
+    lagged = early.T @ late / early.shape[0]
+    residuals = residuals.reshape(-1, num_parameters)
+    correlation = eigh(
+        (lagged + lagged.T) / 2,
+        residuals.T @ residuals / residuals.shape[0],
+        eigvals_only=True,
+    )[-1]
+    if not 0 < correlation < 1:
+        raise ValueError(
+            f"The largest correlation of positions {lag * stride} steps apart "
+            f"is {correlation:.3g}: no correlation time can be measured."
+        )
+    return -lag * stride / numpy.log(correlation)
+
+
+def get_window(positions, thin, num_times=5, lag=10000):
+    """
+    Return how many of the last steps to find the groups from.
+
+    They are the last 5 correlation times (see `get_correlation_time()`) of
+    the chain, or all of it after the burn-in if that is shorter. The
+    correlation time is measured on the whole chain: in a short part of it,
+    each walker's mean follows the walker's slow drift.
+
+    Args:
+        positions(array):    The walker positions after the burn-in
+            (thinned), shape (steps, walkers, parameters).
+
+        thin(int):    How many of the chain's steps one of these is.
+
+        num_times(float):    How many correlation times to use.
+
+        lag(int):    The lag at which to measure the correlation time, in
+            steps of the chain.
+
+    Returns:
+        int:    The number of (thinned) steps.
+    """
+
+    num_steps = positions.shape[0]
+    correlation_time = get_correlation_time(positions, max(1, lag // thin))
+    window = int(min(num_steps, numpy.ceil(num_times * correlation_time)))
+    _logger.info(
+        "Correlation time of the slowest direction: %.0f steps. Groups are "
+        "found from the last %d of the %d steps after the burn-in.",
+        correlation_time * thin,
+        window * thin,
+        num_steps * thin,
+    )
+    return window
 
 
 def get_line(points, direction):

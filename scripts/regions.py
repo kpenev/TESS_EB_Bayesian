@@ -60,7 +60,7 @@ class RegionRule:  # pylint: disable=too-many-instance-attributes
 
         labels(array):    The region of each main-chain position, shape
             (steps, walkers): the labels the rule was built from, which it
-            reproduces.
+            reproduces, after those `label_earlier()` adds.
     """
 
     def __init__(self, grouping, positions):
@@ -270,6 +270,31 @@ class RegionRule:  # pylint: disable=too-many-instance-attributes
                     ("leaf", int(leaf)) if large else "fallback", points[here]
                 )[1]
         return regions
+
+    def label_earlier(self, positions):
+        """
+        Add the regions of the positions before those the rule was built from.
+
+        Groups are found from the last part of the main chain, but the
+        convergence of the large regions is tested, and their samples taken,
+        from all of it.
+
+        Args:
+            positions(array):    The earlier positions of the main chain,
+                shape (steps, walkers, parameters).
+        """
+
+        distinct, index = numpy.unique(
+            positions.reshape(-1, positions.shape[-1]),
+            axis=0,
+            return_inverse=True,
+        )
+        self.labels = numpy.concatenate(
+            [
+                self.classify(distinct)[index].reshape(positions.shape[:2]),
+                self.labels,
+            ]
+        )
 
     def _get_search(self, key):
         """
@@ -517,14 +542,15 @@ def build_region_rule(main_chain, grouping, config):
     """
     Return the rule assigning points to bridge-sampling regions (step 4).
 
-    Built before the local chains, which it confines to their regions.
+    Built before the local chains, which it confines to their regions, from
+    the part of the main chain the groups were found from (its last steps).
 
     Args:
         main_chain(MainChain):    The main chain.
 
         grouping(dict):    ``splits``, ``coarse_labels`` and ``excursions``
             from `walker_groups.find_groups()`, and ``labels`` (the group of
-            each position after 1b).
+            each position after 1b), for the last steps of the main chain.
 
         config:    The command line configuration
             (``group_min_large_walkers``).
@@ -533,12 +559,14 @@ def build_region_rule(main_chain, grouping, config):
         (RegionRule, dict):    The rule, and the dropped excursions' share of
         each large region's positions (see `_drop_excursions()`). The rule's
         ``labels`` are the region of each main-chain position: its group,
-        except that excursions in small regions are in no region. Everything
+        except that excursions in small regions are in no region. The rule
+        assigns the positions before those grouped. Everything
         after the rule uses these labels; how each region was found is still
         told by the grouping's own (TEC-161 comments of 2026-12-14).
     """
 
     labels = grouping["labels"]
+    positions = main_chain.positions[-labels.shape[0] :]
     large_groups = []
     small_groups = []
     for group in numpy.unique(labels):
@@ -558,7 +586,7 @@ def build_region_rule(main_chain, grouping, config):
                 "large_groups": large_groups,
                 "small_groups": small_groups,
             },
-            main_chain.positions,
+            positions,
         )
 
     rule = make_rule()
@@ -566,7 +594,7 @@ def build_region_rule(main_chain, grouping, config):
     dropped_fractions = {}
     if dropped.any():
         labels, dropped_fractions = _drop_excursions(
-            rule, labels, dropped, main_chain.positions
+            rule, labels, dropped, positions
         )
         small_groups = [
             group for group in small_groups if (labels == group).any()
@@ -594,6 +622,8 @@ def build_region_rule(main_chain, grouping, config):
             here.mean(),
             here.any(axis=0).sum(),
         )
+    if labels.shape[0] < main_chain.positions.shape[0]:
+        rule.label_earlier(main_chain.positions[: -labels.shape[0]])
     return rule, dropped_fractions
 
 

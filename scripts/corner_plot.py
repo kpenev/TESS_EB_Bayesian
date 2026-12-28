@@ -288,8 +288,8 @@ def plot_main_chain(main_chain, labels, discarded, config, results=None):
     Args:
         main_chain(MainChain):    The main chain.
 
-        labels(array):    The group of each position, shape (steps,
-            walkers).
+        labels(array):    The group of each position of its last steps, shape
+            (steps, walkers). Only those are plotted.
 
         discarded(set):    The discarded groups.
 
@@ -301,11 +301,13 @@ def plot_main_chain(main_chain, labels, discarded, config, results=None):
             there are any) shows only the main chain.
     """
 
-    log_prob = main_chain.log_prob
+    log_prob = main_chain.log_prob[-labels.shape[0] :]
     min_log_prob = log_prob[numpy.isfinite(log_prob)].min()
     plot_data = {}
     plot_data[None], ranges = get_plot_data(
-        main_chain.backend.get_blobs(discard=config.burn_in, thin=config.thin),
+        main_chain.backend.get_blobs(discard=config.burn_in, thin=config.thin)[
+            -labels.shape[0] :
+        ],
         log_prob,
         min_log_prob,
         config,

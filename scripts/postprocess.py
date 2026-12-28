@@ -41,6 +41,7 @@ from postprocess_results import (
     write_results,
 )
 from regions import build_region_rule, check_dropped_mass
+from slow_directions import get_window
 from walker_groups import (
     find_groups,
     get_found_by,
@@ -593,6 +594,8 @@ def save_results(main_chain, grouping, rule, results, config):
             "chain_steps": main_chain.backend.iteration,
             "burn_in": config.burn_in,
             "thin": config.thin,
+            # The last steps of the chain, which the groups were found from.
+            "grouping_steps": grouping[0].shape[0] * config.thin,
             "seed": config.seed,
             "git_hash": str(
                 git.repo.Repo(
@@ -652,8 +655,9 @@ def main(config, main_chain=None):
         config.thin,
         main_chain.positions.shape[1],
     )
+    window = get_window(main_chain.positions, config.thin)
     # Labels, coarse labels, splits, isolated separations, excursions.
-    grouping = find_groups(main_chain.positions, config)
+    grouping = find_groups(main_chain.positions[-window:], config)
     labels = grouping[0]
     for group in range(labels.max() + 1):
         here = labels == group

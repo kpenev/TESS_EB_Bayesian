@@ -87,7 +87,9 @@ def _get_log_limits(main_chain, rule, grouping, config):
     """
 
     volumes = get_volumes_before_cuts(
-        main_chain.positions, grouping, config.group_min_large_walkers
+        main_chain.positions[-grouping[0].shape[0] :],
+        grouping,
+        config.group_min_large_walkers,
     )
     return {
         region: float(
