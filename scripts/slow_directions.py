@@ -201,7 +201,7 @@ def get_line(points, direction):
 
     Returns:
         array:    The two ends, one per row, for
-        `split_boundary.place_boundary()`: where the positions along the line
+        `split_boundary.find_boundaries()`: where the positions along the line
         start and end.
     """
 

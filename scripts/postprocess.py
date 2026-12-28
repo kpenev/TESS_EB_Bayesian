@@ -95,13 +95,13 @@ def parse_command_line(args=None):
     parser.add_argument(
         "--group-max-crossing-ratio",
         type=float,
-        default=0.2,
+        default=0.1,
         help="A split is tried only if, somewhere between the means of its two "
         "halves, walkers cross a plane less often than this fraction of how "
-        "often they cross the center of the larger half, both per position in "
-        "the smaller of the halves the plane leaves (split_boundary.py). It is "
-        "kept only if walkers also do not mix between the halves "
-        "(walker_mixing.py).",
+        "often they cross the center of either half, or never "
+        "(split_boundary.py). Each is per position in the smaller of the "
+        "parts the plane leaves. It is kept only if walkers also do not mix "
+        "between the halves (walker_mixing.py).",
     )
     parser.add_argument(
         "--group-min-split-walkers",

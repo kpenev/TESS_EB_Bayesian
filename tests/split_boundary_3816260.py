@@ -107,7 +107,7 @@ def get_empty_stretch(split, positions, selected):
     classifier = split["classifier"]
     offsets = project(
         (positions[selected] - classifier["mean"]) / classifier["scale"],
-        classifier["kmeans"].cluster_centers_,
+        classifier["line"],
     )
     edges = numpy.unique(
         numpy.concatenate(([0.0, 1.0], offsets[(offsets > 0) & (offsets < 1)]))
@@ -209,7 +209,9 @@ def main():
         main_chain.backend.iteration,
     )
     loaded = perf_counter()
-    with patch("walker_groups.place_boundary", return_value=0.5):
+    with patch(
+        "walker_groups.find_boundaries", return_value=([(0.5, 0.0)], 0.0)
+    ):
         old_rule = regroup(main_chain, config)[1]
     regrouped = perf_counter()
     if not numpy.array_equal(old_rule.labels, numpy.asarray(stored["labels"])):

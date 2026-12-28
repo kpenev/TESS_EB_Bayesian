@@ -5,17 +5,21 @@ The first parameter's posterior is a mixture of two unit Gaussians at -2.5
 and +2.5, deep enough a dip for 1a to try a split there; the other
 parameters are independent AR(1) Gaussians. Walkers move through the mixture
 by a random-walk Metropolis, so they cross the dip along continuous paths.
-The mixing check should keep no split between the modes when walkers cross
-freely, whatever the weights, and keep it in the control, where each walker
-stays in the mode it started in (TEC-142, the one untested case of the
-2026-11-30 mixing check).
+No split between the modes should be kept when walkers cross freely, whatever
+the weights, and it should be in the control, where each walker stays in the
+mode it started in (TEC-142, the one untested case of the 2026-11-30 mixing
+check).
+
+With the default options, a split may be ruled out because there is no gap,
+before the mixing check. So the freely crossing walkers are also tried with a
+loose limit on the crossing ratio, 0.5: then splits must reach the mixing check.
 
 Run with the pipeline's scripts on the path:
 
     PYTHONPATH=scripts python3 tests/mixing_check_toy.py
 """
 
-from argparse import ArgumentParser
+from argparse import ArgumentParser, Namespace
 import sys
 
 import numpy
@@ -27,6 +31,7 @@ from walker_groups import find_groups
 _centre = 2.5
 _num_parameters = 4
 _rho = 0.95
+_loose_limit = 0.5
 
 
 def _log_mode_density(values, weights):
@@ -110,18 +115,10 @@ def _run(label, weights, frozen, options, config):
         > 0.99
         for split in kept
     )
-    if not splits:
+    outcome = "split along the dip kept" if separated else "no split kept"
+    passed = separated == frozen
+    if not splits and config.group_max_crossing_ratio == _loose_limit:
         outcome, passed = "inconclusive: no split was tested", False
-    elif frozen:
-        outcome, passed = (
-            "split along the dip kept" if separated else "no split kept",
-            separated,
-        )
-    else:
-        outcome, passed = (
-            "split along the dip kept" if separated else "no split kept",
-            not separated,
-        )
     print(
         f"{'PASS' if passed else 'FAIL'} {label}: {outcome}; {len(splits)} "
         f"splits tested, {len(kept)} kept; crossings per walker median "
@@ -139,21 +136,36 @@ def main():
     parser.add_argument("--steps", type=int, default=8000)
     parser.add_argument("--walkers", type=int, default=256)
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument(
+        "--scenarios",
+        type=int,
+        nargs="+",
+        default=range(5),
+        help="Only these (from 0), e.g. to run them side by side.",
+    )
     options = parser.parse_args()
     # The pipeline's options, at their defaults (the TIC and burn-in are
     # required but unused).
     sys.argv = [sys.argv[0], "0", "--burn-in", "0"]
     config = parse_command_line()
-    results = [
-        _run("mixing, equal weights", (0.5, 0.5), False, options, config),
-        _run("mixing, weights 0.3 and 0.7", (0.3, 0.7), False, options, config),
-        _run(
+    loose = Namespace(
+        **{**vars(config), "group_max_crossing_ratio": _loose_limit}
+    )
+    scenarios = [
+        ("mixing, equal weights", (0.5, 0.5), False, config),
+        ("mixing, weights 0.3 and 0.7", (0.3, 0.7), False, config),
+        ("mixing, equal weights, loose limit", (0.5, 0.5), False, loose),
+        ("mixing, weights 0.3 and 0.7, loose limit", (0.3, 0.7), False, loose),
+        (
             "control: frozen walkers, weights 0.3 and 0.7",
             (0.3, 0.7),
             True,
-            options,
             config,
         ),
+    ]
+    results = [
+        _run(*scenarios[index][:3], options, scenarios[index][3])
+        for index in options.scenarios
     ]
     print(f"{sum(results)} of {len(results)} scenarios passed.")
 

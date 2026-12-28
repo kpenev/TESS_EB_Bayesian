@@ -12,7 +12,7 @@ from scipy.sparse.csgraph import connected_components
 from sklearn.cluster import KMeans
 
 from slow_directions import get_line, get_slow_directions
-from split_boundary import in_second_half, place_boundary
+from split_boundary import find_boundaries, in_second_half
 from walker_distances import get_walker_distances
 from walker_mixing import find_start_discard
 
@@ -97,8 +97,8 @@ def _make_split(positions, selected, classifier, crossing_ratio):
 
         classifier(dict):    See `_bisect()`.
 
-        crossing_ratio(float):    The lowest crossing ratio along its line
-            (see `split_boundary.place_boundary()`).
+        crossing_ratio(float):    The crossing ratio of the gap it is at (see
+            `split_boundary.find_boundaries()`).
 
     Returns:
         (bytes, dict):    The key (the same for splits that differ only in
@@ -122,10 +122,10 @@ def _bisect(positions, selected, group, rng, config):
     """
     Return the ways to split a group of walker positions at a gap.
 
-    If walkers cross some plane across one of the lines tried (see
-    `_get_lines()`) rarely enough for a gap, the boundary goes there,
-    otherwise the line is dropped (see `split_boundary.place_boundary()`,
-    TEC-164). The distinct splits that result are returned.
+    Each separate gap along each of the lines tried (see `_get_lines()`), where
+    walkers cross rarely enough, gives a split (see
+    `split_boundary.find_boundaries()`, TEC-164). The distinct ones are
+    returned.
 
     Args:
         positions(array):    All walker positions, shape (steps, walkers,
@@ -163,21 +163,20 @@ def _bisect(positions, selected, group, rng, config):
     splits = {}
     lowest_ratio = numpy.inf
     for line, is_slow in _get_lines(points, selected, group, rng, config):
-        offset, crossing_ratio = place_boundary(
+        found = find_boundaries(
             points, selected, line, config.group_max_crossing_ratio
         )
-        lowest_ratio = min(lowest_ratio, crossing_ratio)
-        if offset is None:
-            continue
-        key, split = _make_split(
-            positions,
-            selected,
-            {"line": line, "offset": offset, **standard},
-            crossing_ratio,
-        )
-        split["is_slow"] = is_slow
-        # The first line to give a split defines it.
-        splits.setdefault(key, split)
+        lowest_ratio = min(lowest_ratio, found[1])
+        for offset, crossing_ratio in found[0]:
+            made = _make_split(
+                positions,
+                selected,
+                {"line": line, "offset": offset, **standard},
+                crossing_ratio,
+            )
+            made[1]["is_slow"] = is_slow
+            # The first line to give a split defines it.
+            splits.setdefault(*made)
     return (
         sorted(splits.values(), key=lambda split: split["crossing_rate"]),
         lowest_ratio,
@@ -804,7 +803,7 @@ def get_found_details(region, found_by, grouping):
         dict:    For the main region of a coarse group from kept splits
         (``"split"``), ``split_crossing_ratios`` and
         ``split_crossing_rates``: the crossing ratio (see
-        `split_boundary.place_boundary()`) and the crossing rate (walker
+        `split_boundary.find_boundaries()`) and the crossing rate (walker
         moves between the halves per position in the smaller half, see
         `_bisect()`) of each kept split bounding its coarse group (more than
         one if that group was split again). The mixing test's burn-in is not
