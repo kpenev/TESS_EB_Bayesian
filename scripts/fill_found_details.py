@@ -95,6 +95,9 @@ def get_details(tic_id, postprocess_fname):
             str(provenance["thin"]),
             "--seed",
             str(provenance["seed"]),
+            # This runs in a worker process, which cannot start others.
+            "--num-parallel",
+            "1",
         ]
     )
     main_chain = MainChain(config)

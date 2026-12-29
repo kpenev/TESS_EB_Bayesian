@@ -9,82 +9,16 @@ import logging
 
 import numpy
 from scipy.sparse.csgraph import connected_components
-from sklearn.cluster import KMeans
 
-from slow_directions import get_line, get_slow_directions
-from split_boundary import find_boundaries, in_second_half
+from split_boundary import in_second_half
+from split_search import find_gaps
 from walker_distances import get_walker_distances
 from walker_mixing import find_start_discard
 
 _logger = logging.getLogger(__name__)
 
 
-def _get_lines(points, selected, group, rng, config):
-    """
-    Return the lines across which to look for a gap in a group.
-
-    Those joining the centers of the distinct 2-means runs, and those along
-    the directions in which the group's walkers move slowest (see
-    `slow_directions.py`). 2-means prefers halves of similar extent and its
-    lines can be tilted enough to hide a gap; the slow directions can miss a
-    small or short-lived part of the group, so both are tried (TEC-164).
-
-    A 2-means run that does not converge strictly is dropped (TEC-142 comment
-    of 2026-12-03 on the 2-means iteration limit).
-
-    Args:
-        points(array):    The group's standardized positions, one per row, in
-            the order of the true entries of ``selected``.
-
-        selected(array):    Which positions are in the group, shape (steps,
-            walkers).
-
-        group(int):    The group's label, for the log.
-
-        rng(numpy.random.Generator):    Seeds the 2-means runs.
-
-        config:    The command line configuration (``group_kmeans_*``).
-
-    Returns:
-        [(array, bool)]:    The two ends of each line, one per row, and
-        whether it is along a slow direction.
-    """
-
-    runs = {}
-    dropped = 0
-    for _ in range(config.group_kmeans_restarts):
-        kmeans = KMeans(
-            n_clusters=2,
-            init="k-means++",
-            n_init=1,
-            max_iter=config.group_kmeans_max_iterations,
-            tol=0.0,
-            random_state=int(rng.integers(2**32)),
-        ).fit(points)
-        if kmeans.n_iter_ >= config.group_kmeans_max_iterations:
-            dropped += 1
-        elif numpy.bincount(kmeans.labels_, minlength=2).min() > 0:
-            # Runs that differ only in which half is the second are the same.
-            runs.setdefault(
-                (kmeans.labels_ == kmeans.labels_[0]).tobytes(),
-                kmeans.cluster_centers_,
-            )
-    if dropped:
-        _logger.warning(
-            "Group %d: %d of %d 2-means runs did not converge within %d "
-            "iterations and were dropped.",
-            group,
-            dropped,
-            config.group_kmeans_restarts,
-            config.group_kmeans_max_iterations,
-        )
-    return [(centers, False) for centers in runs.values()] + [
-        (get_line(points, direction), True)
-        for direction in get_slow_directions(points, selected)
-    ]
-
-
-def _make_split(positions, selected, classifier, crossing_ratio):
+def _make_split(positions, selected, classifier):
     """
     Return the key and the record of the split a classifier defines.
 
@@ -97,13 +31,10 @@ def _make_split(positions, selected, classifier, crossing_ratio):
 
         classifier(dict):    See `_bisect()`.
 
-        crossing_ratio(float):    The crossing ratio of the gap it is at (see
-            `split_boundary.find_boundaries()`).
-
     Returns:
         (bytes, dict):    The key (the same for splits that differ only in
-        which half is the second) and the split's entries in the list
-        `_bisect()` returns.
+        which half is the second) and the entries of the split that
+        `_bisect()` returns which follow from the classifier.
     """
 
     second = in_second_half(classifier, positions[selected])
@@ -111,21 +42,62 @@ def _make_split(positions, selected, classifier, crossing_ratio):
     in_second[selected] = second
     return (second == second[0]).tobytes(), {
         "in_second": in_second,
-        "crossing_ratio": crossing_ratio,
         "crossing_rate": _count_crossings(selected, in_second)
         / min(second.sum(), second.size - second.sum()),
         "classifier": classifier,
     }
 
 
-def _bisect(positions, selected, group, rng, config):
+def _order_splits(splits, num_positions):
+    """
+    Return the splits in the order in which to try them.
+
+    Fewest crossings per position of the smaller half first: across that
+    boundary the walkers take longest to equilibrate. The numbers of crossings
+    can be small, so a split ties with the first one if it has more crossings
+    than that rate gives for its smaller half by at most twice the Poisson
+    noise (of the difference). Of those that tie, the one with the deepest dip
+    goes first. The next is found in the same way from the remaining ones.
+
+    Args:
+        splits([dict]):    The splits (see `_bisect()`).
+
+        num_positions(int):    The number of positions in the group.
+
+    Returns:
+        [dict]:    The splits in order.
+    """
+
+    remaining = []
+    for split in splits:
+        in_second = int(split["in_second"].sum())
+        smaller = min(in_second, num_positions - in_second)
+        remaining.append(
+            (split, smaller, round(split["crossing_rate"] * smaller))
+        )
+    ordered = []
+    while remaining:
+        _, smaller, crossings = min(
+            remaining, key=lambda entry: (entry[2] / entry[1], -entry[1])
+        )
+        rate = crossings / smaller
+        best = min(
+            (
+                entry
+                for entry in remaining
+                if entry[2] - rate * entry[1]
+                <= 2.0 * numpy.sqrt(entry[2] + rate * entry[1])
+            ),
+            key=lambda entry: (entry[0]["dip"], -entry[1]),
+        )
+        ordered.append(best[0])
+        remaining = [entry for entry in remaining if entry is not best]
+    return ordered
+
+
+def _bisect(positions, selected, rng, config):
     """
     Return the ways to split a group of walker positions at a gap.
-
-    Each separate gap along each of the lines tried (see `_get_lines()`), where
-    walkers cross rarely enough, gives a split (see
-    `split_boundary.find_boundaries()`, TEC-164). The distinct ones are
-    returned.
 
     Args:
         positions(array):    All walker positions, shape (steps, walkers,
@@ -134,53 +106,40 @@ def _bisect(positions, selected, group, rng, config):
         selected(array):    Which positions are in the group to split,
             shape (steps, walkers).
 
-        group(int):    The group's label, for the log.
+        rng(numpy.random.Generator):    Used by the search for gaps.
 
-        rng(numpy.random.Generator):    Seeds the 2-means runs.
-
-        config:    The command line configuration
-            (``group_max_crossing_ratio`` and the options of `_get_lines()`).
+        config:    The command line configuration (see
+            `split_search.find_gaps()`).
 
     Returns:
         ([dict], float):
-            The splits, fewest crossings first. Entries: ``in_second``:
-            whether each position is in the second half, shape (steps,
-            walkers); ``crossing_ratio``: see `_make_split()`;
-            ``crossing_rate``: the number of walker moves between the halves
-            per position in the smaller half (normalizing keeps lopsided splits,
-            which see few moves only because they cut off a thinly visited edge,
-            from being favored); ``classifier``: the ends of the ``line``
-            across which the boundary is, the ``mean`` and ``scale`` that
-            standardize positions for it, and the boundary's ``offset`` along
-            the line (see `split_boundary.in_second_half()`). Also the lowest
-            crossing ratio along all lines (infinity if there is none).
+            The splits, in the order in which to try them (see
+            `_order_splits()`). Entries: ``in_second``: whether each position
+            is in the second half, shape (steps, walkers); ``dip``: the lowest
+            density of moves between the halves relative to that typical of
+            them, and ``width``: that of the gap (see `split_boundary.Gap`);
+            ``source``: the line it was found from; ``crossing_rate``: the
+            number of walker moves between the halves per position in the
+            smaller half (normalizing keeps lopsided splits, which see few
+            moves only because they cut off a thinly visited edge, from being
+            favored); ``classifier``: the ends of the ``line`` across which
+            the boundary is, the ``mean`` and ``scale`` that standardize
+            positions for it, and the boundary's ``offset`` along the line
+            (see `split_boundary.in_second_half()`). Also the lowest dip
+            found, gap or not (infinity if there is none).
     """
 
-    points = positions[selected]
-    standard = {"mean": points.mean(axis=0), "scale": points.std(axis=0)}
-    standard["scale"][standard["scale"] == 0] = 1.0
-    points = (points - standard["mean"]) / standard["scale"]
     splits = {}
-    lowest_ratio = numpy.inf
-    for line, is_slow in _get_lines(points, selected, group, rng, config):
-        found = find_boundaries(
-            points, selected, line, config.group_max_crossing_ratio
-        )
-        lowest_ratio = min(lowest_ratio, found[1])
-        for offset, crossing_ratio in found[0]:
-            made = _make_split(
-                positions,
-                selected,
-                {"line": line, "offset": offset, **standard},
-                crossing_ratio,
-            )
-            made[1]["is_slow"] = is_slow
-            # The first line to give a split defines it.
-            splits.setdefault(*made)
-    return (
-        sorted(splits.values(), key=lambda split: split["crossing_rate"]),
-        lowest_ratio,
-    )
+    lowest_dip = numpy.inf
+    for source, gap, classifier in find_gaps(positions, selected, rng, config):
+        lowest_dip = min(lowest_dip, gap.dip)
+        if gap.width == 0:
+            continue
+        key, split = _make_split(positions, selected, classifier)
+        split.update(dip=gap.dip, width=gap.width, source=source)
+        # The first line to give a split defines it.
+        splits.setdefault(key, split)
+    return _order_splits(splits.values(), selected.sum()), lowest_dip
 
 
 def _count_crossings(in_group, in_second):
@@ -268,15 +227,14 @@ def _find_coarse_groups(positions, config):
     """
     Return the coarse group of every walker position (step 1a of TEC-142).
 
-    Groups are bisected recursively by planes: across each of the directions
-    in which its walkers move slowest, the plane goes where walkers cross
-    rarely enough for a gap, if there is such a place (see `_bisect()`). Of
-    these splits, the first between whose halves walkers do not mix (see
-    `walker_mixing.py`) is kept. Trying the next split if walkers mix matters:
-    otherwise a split they mix across could hide one they do not. A group with
-    no such split is not tried again. A few isolated walkers may be too small
-    a part of a group to slow any direction; `_find_isolated_walkers()`
-    catches them.
+    Groups are bisected recursively by planes at the gaps between their
+    walkers, if there are any (see `split_search.py`). Of these splits, in the
+    order of `_order_splits()`, the first between whose halves walkers do not
+    mix (see `walker_mixing.py`) is kept. Trying the next split if walkers mix
+    matters: otherwise a split they mix across could hide one they do not. A
+    group with no such split is not tried again. A few isolated walkers may be
+    too small a part of a group to be found this way;
+    `_find_isolated_walkers()` catches them.
 
     Whether the smaller half holds one stuck walker or a real group makes no
     difference: small groups that cannot matter are dropped once the weights
@@ -326,12 +284,12 @@ def _find_coarse_groups(positions, config):
         selected = labels == group
         if selected.any(axis=0).sum() < config.group_min_split_walkers:
             continue
-        splits, lowest_ratio = _bisect(positions, selected, group, rng, config)
+        splits, lowest_dip = _bisect(positions, selected, rng, config)
         if not splits:
             _logger.info(
-                "Group %d is not split: the lowest crossing ratio is %.2f.",
+                "Group %d is not split: the lowest dip is %.3f.",
                 group,
-                lowest_ratio,
+                lowest_dip,
             )
         for split in splits:
             in_second = split.pop("in_second")
@@ -435,8 +393,7 @@ def _find_isolated_walkers(positions, labels, config):
     catches the one or few walkers far from everyone else that bisection
     cannot split off, walkers each stuck in its own hole (even when many of
     them make up a coarse group), and any large group bisection missed (e.g.
-    the middle one of three in a row when every 2-means run cut through
-    it).
+    one no plane separates from the rest).
 
     Args:
         positions(array):    The walker positions, shape (steps, walkers,
@@ -557,14 +514,15 @@ def find_groups(positions, config):
     coarse_labels, splits = _find_coarse_groups(positions, config)
     for split in splits:
         _logger.info(
-            "Split of group %d (%d | %d walkers ever): crossing ratio %.2g, "
-            "boundary at %.3f of the way between the means, %.2g crossings per "
-            "position, thinning %d steps, burn-in %.3g steps (%.3g in the "
-            "group per walker), share error %.2g, drift %.2g +- %.2g: %s.",
+            "Split of group %d (%d | %d walkers ever): dip %.2g, %.2g wide, "
+            "found from %s, %.2g crossings per position, thinning %d steps, "
+            "burn-in %.3g steps (%.3g in the group per walker), share error "
+            "%.2g, drift %.2g +- %.2g: %s.",
             split["group"],
             *split["walkers"],
-            split["crossing_ratio"],
-            split["classifier"]["offset"],
+            split["dip"],
+            split["width"],
+            split["source"],
             split["crossing_rate"],
             split["mixing"].fit.thin * config.thin,
             split["mixing"].fit.get_burn_in() * config.thin,
@@ -801,9 +759,8 @@ def get_found_details(region, found_by, grouping):
 
     Returns:
         dict:    For the main region of a coarse group from kept splits
-        (``"split"``), ``split_crossing_ratios`` and
-        ``split_crossing_rates``: the crossing ratio (see
-        `split_boundary.find_boundaries()`) and the crossing rate (walker
+        (``"split"``), ``split_dips`` and ``split_crossing_rates``: the
+        dip (see `split_boundary.find_gap()`) and the crossing rate (walker
         moves between the halves per position in the smaller half, see
         `_bisect()`) of each kept split bounding its coarse group (more than
         one if that group was split again). The mixing test's burn-in is not
@@ -827,9 +784,7 @@ def get_found_details(region, found_by, grouping):
         if split["kept"] and coarse in (split["group"], split["new_group"])
     ]
     return {
-        "split_crossing_ratios": [
-            float(split["crossing_ratio"]) for split in bounding
-        ],
+        "split_dips": [float(split["dip"]) for split in bounding],
         "split_crossing_rates": [
             float(split["crossing_rate"]) for split in bounding
         ],

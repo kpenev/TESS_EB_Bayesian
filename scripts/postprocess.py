@@ -93,15 +93,13 @@ def parse_command_line(args=None):
         "only makes splits more likely (the safe direction).",
     )
     parser.add_argument(
-        "--group-max-crossing-ratio",
+        "--group-max-dip",
         type=float,
-        default=0.1,
-        help="A split is tried only if, somewhere between the means of its two "
-        "halves, walkers cross a plane less often than this fraction of how "
-        "often they cross the center of either half, or never "
-        "(split_boundary.py). Each is per position in the smaller of the "
-        "parts the plane leaves. It is kept only if walkers also do not mix "
-        "between the halves (walker_mixing.py).",
+        default=0.05,
+        help="A split is tried only if somewhere between its halves the "
+        "density of the walkers' moves is below this fraction of that typical "
+        "of the sparser half (split_boundary.py). It is kept only if walkers "
+        "also do not mix between the halves (walker_mixing.py).",
     )
     parser.add_argument(
         "--group-min-split-walkers",
@@ -113,26 +111,6 @@ def parse_command_line(args=None):
         "deliberately below twice --group-min-large-walkers: a gap missed "
         "here gives a wrong weight silently, while splitting into two small "
         "halves only costs local chains.",
-    )
-    parser.add_argument(
-        "--group-kmeans-restarts",
-        type=int,
-        default=200,
-        help="Each bisection tries the lines of this many 2-means runs and of "
-        "the slowest directions (slow_directions.py), and keeps the split with "
-        "the fewest crossings per position of its smaller half, of those with "
-        "a gap (--group-max-crossing-ratio) between whose halves walkers do "
-        "not mix. About 0.35 s per run per 400 000 positions.",
-    )
-    parser.add_argument(
-        "--group-kmeans-max-iterations",
-        type=int,
-        default=10000,
-        help="A 2-means run that does not converge strictly (no label "
-        "changes) within this many iterations is dropped. On a group close to "
-        "isotropic after standardization no direction is clearly best, and "
-        "runs can take over a thousand iterations (a toy with isotropic "
-        "Gaussian modes took 256 to 1348).",
     )
     parser.add_argument(
         "--group-min-large-walkers",
@@ -333,8 +311,8 @@ def parse_command_line(args=None):
         "--num-parallel",
         type=int,
         default=16,
-        help="The number of processes evaluating the likelihood for local "
-        "chains.",
+        help="The number of processes looking for gaps between groups and "
+        "evaluating the likelihood for local chains.",
     )
     parser.add_argument(
         "--worker-max-tasks",
@@ -355,8 +333,8 @@ def parse_command_line(args=None):
         "--seed",
         type=int,
         default=0,
-        help="Seed of the random number generator used by 2-means and by "
-        "the choice of points to plot.",
+        help="Seed of the random number generator used by the search for gaps "
+        "and by the choice of points to plot.",
     )
     parser.add_argument(
         "--corner-plot-fname",

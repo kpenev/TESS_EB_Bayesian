@@ -134,7 +134,6 @@ def _get_config(directory, *options):
             "--thin=1",
             "--local-chains",
             "--num-parallel=8",
-            "--group-kmeans-restarts=10",
             # The small modes are first cut off together: 17 walkers.
             "--group-min-split-walkers=2",
             # Each mode is a Gaussian.

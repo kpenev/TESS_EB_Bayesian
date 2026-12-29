@@ -66,7 +66,6 @@ def main():
 
     rng = numpy.random.default_rng(0)
     config = parse_command_line(["1", "--thin", "1", "--burn-in", "0"])
-    config.group_kmeans_restarts = 5
     times = numpy.array([10.0, 20.0, 40.0, 100.0])
     positions, in_second = make_chain(times, 4000, rng)
 

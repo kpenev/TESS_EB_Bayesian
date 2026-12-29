@@ -8,11 +8,12 @@ by a random-walk Metropolis, so they cross the dip along continuous paths.
 No split between the modes should be kept when walkers cross freely, whatever
 the weights, and it should be in the control, where each walker stays in the
 mode it started in (TEC-142, the one untested case of the 2026-11-30 mixing
-check).
+check). In the control the modes are at -5 and +5, so that they do not overlap:
+walkers that enter a region both modes share would not all return to their own.
 
 With the default options, a split may be ruled out because there is no gap,
 before the mixing check. So the freely crossing walkers are also tried with a
-loose limit on the crossing ratio, 0.5: then splits must reach the mixing check.
+loose limit on the dip, 0.5: then splits must reach the mixing check.
 
 Run with the pipeline's scripts on the path:
 
@@ -29,6 +30,7 @@ from postprocess import parse_command_line
 from walker_groups import find_groups
 
 _centre = 2.5
+_control_centre = 5.0
 _num_parameters = 4
 _rho = 0.95
 _loose_limit = 0.5
@@ -45,7 +47,7 @@ def _log_mode_density(values, weights):
 
 def _simulate(weights, frozen, shape, rng):
     """
-    Return the walkers' positions and log-probabilities.
+    Return the walkers' positions, shape (steps, walkers, parameters).
 
     Args:
         weights((float, float)):    The weights of the two modes.
@@ -55,14 +57,11 @@ def _simulate(weights, frozen, shape, rng):
         shape((int, int)):    Steps and walkers.
 
         rng(numpy.random.Generator):    The random numbers.
-
-    Returns:
-        (array, array):    Positions, shape (steps, walkers, parameters), and
-        log-probabilities, shape (steps, walkers).
     """
 
     steps, walkers = shape
-    modes = numpy.where(rng.random(walkers) < weights[0], -_centre, _centre)
+    centre = _control_centre if frozen else _centre
+    modes = numpy.where(rng.random(walkers) < weights[0], -centre, centre)
     first = numpy.empty(shape)
     first[0] = modes + rng.standard_normal(walkers)
     for step in range(1, steps):
@@ -78,18 +77,15 @@ def _simulate(weights, frozen, shape, rng):
             proposal, weights
         ) - _log_mode_density(first[step - 1], weights)
         first[step] = numpy.where(accept, proposal, first[step - 1])
-    # Independent, so each mode is isotropic: the hard case for 2-means when
-    # 1a tries to split a mode further (no direction is clearly best).
+    # Independent, so each mode is isotropic: no direction is clearly best when
+    # 1a tries to split a mode further.
     others = numpy.empty((steps, walkers, _num_parameters - 1))
     others[0] = rng.standard_normal(others.shape[1:])
     for step in range(1, steps):
         others[step] = _rho * others[step - 1] + numpy.sqrt(
             1 - _rho**2
         ) * rng.standard_normal(others.shape[1:])
-    positions = numpy.concatenate([first[:, :, None], others], axis=2)
-    return positions, _log_mode_density(first, weights) + norm.logpdf(
-        others
-    ).sum(axis=2)
+    return numpy.concatenate([first[:, :, None], others], axis=2)
 
 
 def _run(label, weights, frozen, options, config):
@@ -100,7 +96,7 @@ def _run(label, weights, frozen, options, config):
         frozen,
         (options.steps, options.walkers),
         numpy.random.default_rng(options.seed),
-    )[0]
+    )
     sides = positions[:, :, 0] > 0
     crossings = (sides[1:] != sides[:-1]).sum(axis=0)
     coarse_labels, splits = find_groups(positions, config)[1:3]
@@ -117,7 +113,7 @@ def _run(label, weights, frozen, options, config):
     )
     outcome = "split along the dip kept" if separated else "no split kept"
     passed = separated == frozen
-    if not splits and config.group_max_crossing_ratio == _loose_limit:
+    if not splits and config.group_max_dip == _loose_limit:
         outcome, passed = "inconclusive: no split was tested", False
     print(
         f"{'PASS' if passed else 'FAIL'} {label}: {outcome}; {len(splits)} "
@@ -148,9 +144,7 @@ def main():
     # required but unused).
     sys.argv = [sys.argv[0], "0", "--burn-in", "0"]
     config = parse_command_line()
-    loose = Namespace(
-        **{**vars(config), "group_max_crossing_ratio": _loose_limit}
-    )
+    loose = Namespace(**{**vars(config), "group_max_dip": _loose_limit})
     scenarios = [
         ("mixing, equal weights", (0.5, 0.5), False, config),
         ("mixing, weights 0.3 and 0.7", (0.3, 0.7), False, config),

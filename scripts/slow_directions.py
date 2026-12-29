@@ -201,8 +201,8 @@ def get_line(points, direction):
 
     Returns:
         array:    The two ends, one per row, for
-        `split_boundary.find_boundaries()`: where the positions along the line
-        start and end.
+        `split_boundary.project()`: where the positions along the line start
+        and end.
     """
 
     offsets = points @ direction

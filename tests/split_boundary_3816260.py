@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Validate split boundaries placed where walkers cross least on TIC 3816260.
+Validate split boundaries placed at gaps between walkers on TIC 3816260.
 
 The case that motivated TEC-164: 1a split region 0 from region 2 at the
 2-means midpoint, inside mode 2's tail, so region 0 held positions of
@@ -17,9 +17,8 @@ check the criteria fixed beforehand (TEC-164 comment of 2026-12-16):
     their labels.
 6.  Every other change is reported, not judged.
 
-First the grouping is redone with every boundary at its 2-means midpoint
-(the code before TEC-164); it must reproduce the stored regions, so that the
-comparison is with what the stored results were built on.
+The comparison is with the stored regions, so it only means something while
+the stored results are from before TEC-164 (boundaries at 2-means midpoints).
 
 Run from scripts/ with the scripts directory added to PYTHONPATH; needs the
 target's samples and post-processing files.
@@ -29,7 +28,6 @@ from collections import Counter
 import logging
 import sys
 from time import perf_counter
-from unittest.mock import patch
 
 import h5py
 import numpy
@@ -209,20 +207,12 @@ def main():
         main_chain.backend.iteration,
     )
     loaded = perf_counter()
-    with patch(
-        "walker_groups.find_boundaries", return_value=([(0.5, 0.0)], 0.0)
-    ):
-        old_rule = regroup(main_chain, config)[1]
-    regrouped = perf_counter()
-    if not numpy.array_equal(old_rule.labels, numpy.asarray(stored["labels"])):
-        sys.exit("The midpoint regrouping differs from the stored regions.")
     grouping, rule = regroup(main_chain, config)
     print(
-        f"Times: loading {loaded - start:.0f} s, midpoint regrouping "
-        f"{regrouped - loaded:.0f} s, regrouping "
-        f"{perf_counter() - regrouped:.0f} s."
+        f"Times: loading {loaded - start:.0f} s, regrouping "
+        f"{perf_counter() - loaded:.0f} s."
     )
-    results = check_walkers(old_rule.labels, rule.labels)
+    results = check_walkers(numpy.asarray(stored["labels"]), rule.labels)
     results.extend(
         check_split(
             grouping,
