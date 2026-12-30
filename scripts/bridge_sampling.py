@@ -463,23 +463,84 @@ def solve_bridge_equation(sample_log_ratios, draw_log_ratios, sample_weight):
     )
 
 
+def _solve_with_size(samples, walkers, draws, sample_size):
+    """
+    Solve the bridge equation for a given effective size of the samples.
+
+    Args:
+        samples, walkers, draws:    See `estimate_log_evidence()`.
+
+        sample_size(float):    The effective size setting the bridge's
+            weights.
+
+    Returns:
+        ((float, array, array), BatchMean):
+            The solution (see `solve_bridge_equation()`) and the mean of the
+            samples' bridge terms.
+    """
+
+    solution = solve_bridge_equation(
+        samples, draws, sample_size / (sample_size + draws.size)
+    )
+    return solution, get_batch_mean(solution[1], walkers)
+
+
+def _find_effective_size(samples, walkers, draws, tolerance):
+    """
+    Return the effective size of the samples' bridge terms that gives itself.
+
+    The size sets the bridge's weights, so it changes the bridge terms, whose
+    effective size it should be. It is found by a bracketing search. Using
+    each resulting size as the next one instead can jump back and forth
+    forever: if some walkers stay where q / g is unusual, a larger size makes
+    them dominate the terms, whose effective size is then small.
+
+    There always is a solution: the resulting size is positive and at most
+    the number of samples.
+
+    Args:
+        samples, walkers, draws, tolerance:    See `estimate_log_evidence()`.
+
+    Returns:
+        float:    The effective size.
+    """
+
+    def excess(log_size):
+        """Return the log of the resulting size over the given one."""
+
+        return (
+            numpy.log(
+                _solve_with_size(samples, walkers, draws, numpy.exp(log_size))[
+                    1
+                ].effective_size
+            )
+            - log_size
+        )
+
+    log_max_size = numpy.log(samples.size)
+    if excess(log_max_size) >= 0:
+        return float(samples.size)
+    log_min_size = 0.0
+    while excess(log_min_size) < 0:
+        log_min_size -= 1.0
+    return float(
+        numpy.exp(brentq(excess, log_min_size, log_max_size, xtol=tolerance))
+    )
+
+
 def estimate_log_evidence(
     sample_log_ratios,
     walkers,
     draw_log_ratios,
     tolerance=1e-3,
-    max_iterations=50,
 ):
     """
     Return a region's log evidence log Z by optimal bridge sampling.
 
     The samples' effective size n1 sets the bridge's weights s1 = n1 / (n1 +
-    n2), s2 = n2 / (n1 + n2) for n2 draws. It starts as the effective size
-    of log q - log g at the samples (free of Z), and is replaced by the
-    effective size of the samples' bridge terms f2 at the solution until it
-    changes by less than ``tolerance`` (relative): that is the size the
-    optimal bridge calls for with autocorrelated samples, and each
-    iteration only re-solves the equation (`solve_bridge_equation()`).
+    n2), s2 = n2 / (n1 + n2) for n2 draws. The optimal bridge calls for the
+    effective size of the samples' bridge terms f2 at the solution, which
+    itself depends on n1 (see `_find_effective_size()`).
 
     The relative error of Z (Fruhwirth-Schnatter 2004, with walker batch
     means in place of an autocorrelation time) is RE^2 = Var(f1) / (n2
@@ -497,11 +558,7 @@ def estimate_log_evidence(
         draw_log_ratios(array):    log q - log g at independent draws from g,
             -inf for draws the region rule assigns to another region.
 
-        tolerance(float):    The relative change of n1 at which its
-            iterations stop.
-
-        max_iterations(int):    Raise an error if n1 has not settled after
-            this many iterations.
+        tolerance(float):    The relative precision of n1.
 
     Returns:
         BridgeEstimate:
@@ -526,30 +583,16 @@ def estimate_log_evidence(
     shift = numpy.median(sample_log_ratios)
     samples = sample_log_ratios - shift
     draws = draw_log_ratios - shift
-    sample_size = float(get_batch_mean(samples, walkers).effective_size)
-    for _ in range(max_iterations):
-        sample_weight = sample_size / (sample_size + draws.size)
-        log_u, sample_terms, draw_terms = solve_bridge_equation(
-            samples, draws, sample_weight
-        )
-        sample_mean = get_batch_mean(sample_terms, walkers)
-        if (
-            abs(sample_mean.effective_size - sample_size)
-            <= tolerance * sample_size
-        ):
-            break
-        sample_size = float(sample_mean.effective_size)
-    else:
-        raise RuntimeError(
-            f"The samples' effective size did not settle in {max_iterations} "
-            f"iterations (last {sample_size:.1f})."
-        )
+    sample_size = _find_effective_size(samples, walkers, draws, tolerance)
+    (log_u, _, draw_terms), sample_mean = _solve_with_size(
+        samples, walkers, draws, sample_size
+    )
     variances = (
         draw_terms.var(ddof=1) / (draws.size * draw_terms.mean() ** 2),
         sample_mean.variance / sample_mean.mean**2,
     )
     return BridgeEstimate(
-        log_u + shift - numpy.log(1.0 - sample_weight),
+        log_u + shift + numpy.log1p(sample_size / draws.size),
         numpy.sqrt(sum(variances)),
         *variances,
         sample_size,
