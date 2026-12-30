@@ -36,6 +36,9 @@ _git_hash = str(
 # The HDF5 group of the post-processing file holding the local chains, each in
 # a group of its own (with its verdict and provenance).
 _chains_group = "local_chains"
+# Where `local_groups.divide_regions()` stores, by region, the positions to
+# start local chains from.
+starts_group = "starting_positions"
 # The longest name of a local chain's buffer file before it is replaced by a
 # hash: well under the 255 bytes most file systems allow, since the buffer's
 # temporary replacements add a suffix (".XXXXXXXX.tmp"); HDF5 group names have
@@ -106,7 +109,7 @@ class ConfinedLogProbability:
 
         self.isochrone_interpolation = log_probability.isochrone_interpolation
         self._log_probability = log_probability
-        self._in_region = in_region
+        self.in_region = in_region
         self._pool = pool
         self._outside = (-numpy.inf,) + (numpy.nan,) * (
             len(log_probability(numpy.zeros(num_parameters))) - 1
@@ -119,7 +122,7 @@ class ConfinedLogProbability:
 
         positions = numpy.asarray(positions)
         results = [self._outside] * len(positions)
-        inside = numpy.flatnonzero(self._in_region(positions))
+        inside = numpy.flatnonzero(self.in_region(positions))
         for index, result in zip(
             inside, self._pool.map(self._log_probability, positions[inside])
         ):
@@ -195,12 +198,44 @@ def get_starting_offsets(distinct, widths, num_walkers, rng, **spreads):
     )
 
 
+def _choose_centers(owners, num_walkers, rng):
+    """
+    Choose which of a group's distinct positions to start walkers from.
+
+    Args:
+        owners(array):    The main-chain walker of each distinct position.
+
+        num_walkers(int):    How many to choose.
+
+        rng(numpy.random.Generator):    Chooses them.
+
+    Returns:
+        array:    The indices of the chosen positions: one of each owner (of
+        ``num_walkers`` of them if there are more), the others chosen among
+        all remaining positions, repeated only if there are too few.
+    """
+
+    chosen = numpy.array(
+        [
+            rng.choice(numpy.flatnonzero(owners == owner))
+            for owner in rng.permutation(numpy.unique(owners))[:num_walkers]
+        ]
+    )
+    others = numpy.setdiff1d(numpy.arange(owners.size), chosen)
+    missing = num_walkers - chosen.size
+    if others.size < missing:
+        return numpy.append(chosen, rng.choice(owners.size, missing))
+    return numpy.append(chosen, rng.choice(others, missing, replace=False))
+
+
 def get_starting_walkers(group, num_walkers, rng, evaluate, max_halvings=30):
     """
     Return starting walkers around a group's distinct positions.
 
     Each walker is at one of the group's positions (a different one each if
-    there are enough), plus a small random offset in the directions these do
+    there are enough), at least one at a position of each main-chain walker in
+    the group (as far as there are enough), so that no place where one is
+    stuck is left out, plus a small random offset in the directions these do
     not cover (see `get_starting_offsets()`). The offset of a walker that
     ends up outside the region, or where the posterior is zero, is halved
     until it does not.
@@ -222,11 +257,11 @@ def get_starting_walkers(group, num_walkers, rng, evaluate, max_halvings=30):
         array:    The starting walkers, one per row.
     """
 
-    distinct = numpy.unique(group["positions"], axis=0)
+    distinct, index = numpy.unique(
+        group["positions"], axis=0, return_index=True
+    )
     centers = distinct[
-        rng.choice(
-            len(distinct), num_walkers, replace=len(distinct) < num_walkers
-        )
+        _choose_centers(group["owners"][index], num_walkers, rng)
     ]
     offsets = get_starting_offsets(distinct, group["widths"], num_walkers, rng)
     pending = numpy.arange(num_walkers)
@@ -308,6 +343,52 @@ def find_leak(local_positions, typical_regions):
     return None
 
 
+def _use_stored_starts(group, in_region, num_walkers, rng):
+    """
+    Return a group to start from the stored positions, if it has any.
+
+    Args:
+        group(dict):    See `run_local_chain()`.
+
+        in_region:    See `run_local_chain()`.
+
+        num_walkers(int):    How many walkers to start.
+
+        rng(numpy.random.Generator):    Chooses positions of the main chain to
+            replace stored ones that are outside of the region.
+
+    Returns:
+        dict:    The group, with only ``num_walkers`` positions, each of its
+        own owner, if positions to start from were stored for its region (see
+        `local_groups.divide_regions()`); otherwise unchanged.
+    """
+
+    with h5py.File(group["fname"], "a") as results:
+        name = f"{starts_group}/{group['region']}"
+        if name not in results:
+            return group
+        positions = results[name][()]
+    positions = positions[in_region(positions)]
+    missing = num_walkers - len(positions)
+    _logger.info(
+        "Starting from %d positions of the local chain that was divided.",
+        len(positions),
+    )
+    if missing > 0:
+        others = numpy.unique(group["positions"], axis=0)
+        positions = numpy.concatenate(
+            (
+                positions,
+                rng.choice(others, missing, replace=len(others) < missing),
+            )
+        )
+    return {
+        **group,
+        "positions": positions,
+        "owners": numpy.arange(len(positions)),
+    }
+
+
 def start_local_chain(group, confined, rng, config, extend=False):
     """
     Return the backend of a group's local chain and its starting walkers.
@@ -350,7 +431,9 @@ def start_local_chain(group, confined, rng, config, extend=False):
         resume = verdict == "unresolved" or (extend and verdict == "converged")
         return backend, (None if resume else verdict)
     walkers = get_starting_walkers(
-        group,
+        _use_stored_starts(
+            group, confined.in_region, config.local_chain_walkers, rng
+        ),
         config.local_chain_walkers,
         rng,
         lambda points: [result[0] for result in confined(points)],
@@ -486,19 +569,17 @@ def run_local_chain(group, in_region, log_likelihood, config, extend=False):
     return verdict
 
 
-def get_group_input(in_group, positions, log_prob, config):
+def get_group_input(labels, region, main_chain, config):
     """
     Return what `run_local_chain()` needs to know about one small group.
 
     Args:
-        in_group(array):    Which positions are in the group, shape (steps,
-            walkers).
+        labels(array):    The group of each main-chain position, shape
+            (steps, walkers).
 
-        positions(array):    The main chain's positions after the burn-in
-            (thinned), shape (steps, walkers, parameters).
+        region(int):    The group.
 
-        log_prob(array):    Their stored log-probabilities, shape (steps,
-            walkers).
+        main_chain(MainChain):    The main chain.
 
         config:    The command line configuration.
 
@@ -506,11 +587,20 @@ def get_group_input(in_group, positions, log_prob, config):
         dict:    See `run_local_chain()`.
     """
 
-    walkers = numpy.flatnonzero(in_group.any(axis=0)).tolist()
+    in_group = labels == region
+    ever = in_group.any(axis=0)
+    walkers = numpy.flatnonzero(ever).tolist()
     fname = config.postprocess_fname_pattern.format(tic_id=config.tic_id)
     # Grouping is deterministic, so the same walkers (all ever in the group)
     # give the same name on a rerun, and the chain is resumed.
     chain_name = "walkers" + "-".join(str(walker) for walker in walkers)
+    if any(
+        numpy.array_equal((labels == other).any(axis=0), ever)
+        for other in numpy.unique(labels[:, ever])
+        if other != region
+    ):
+        # Walkers that visit several groups can give them the same name.
+        chain_name += f"_region{region}"
     unsaved_steps_fname = (
         f"{path.splitext(fname)[0]}.{_chains_group}.{chain_name}"
         ".unsaved_steps"
@@ -521,9 +611,11 @@ def get_group_input(in_group, positions, log_prob, config):
             f"{sha1(chain_name.encode()).hexdigest()}.unsaved_steps"
         )
     return {
+        "region": int(region),
         "walkers": walkers,
-        "positions": positions[in_group],
-        "log_prob": log_prob[in_group],
+        "positions": main_chain.positions[in_group],
+        "log_prob": main_chain.log_prob[in_group],
+        "owners": numpy.nonzero(in_group)[1],
         "fname": fname,
         "chain_name": f"{_chains_group}/{chain_name}",
         "unsaved_steps_fname": unsaved_steps_fname,
@@ -753,9 +845,7 @@ def run_small_region(main_chain, grouping, region, config, extend=False):
     """
 
     labels, rule = grouping
-    group_input = get_group_input(
-        labels == region, main_chain.positions, main_chain.log_prob, config
-    )
+    group_input = get_group_input(labels, region, main_chain, config)
     group_input["moves"] = main_chain.get_moves()
     group_input["widths"] = get_large_widths(main_chain.positions, rule)
     verdict = run_local_chain(

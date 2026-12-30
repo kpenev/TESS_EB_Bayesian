@@ -26,6 +26,11 @@ from bridge_sampling import get_useful_draws
 from corner_plot import plot_main_chain
 from extensions import finish_target, get_pessimistic_weight
 from group_convergence import test_groups
+from local_groups import (
+    divide_regions,
+    load_divisions,
+    remove_moved_chains,
+)
 from local_chain import (
     get_group_input,
     get_local_chain_state,
@@ -438,9 +443,7 @@ def declare_converged(main_chain, labels, small_regions, config):
                 f"TIC {config.tic_id}: region {region}, declared converged, "
                 f"is not a small region of this run ({small_regions})."
             )
-        group_input = get_group_input(
-            labels == region, main_chain.positions, main_chain.log_prob, config
-        )
+        group_input = get_group_input(labels, region, main_chain, config)
         with h5py.File(group_input["fname"], "a") as results:
             if group_input["chain_name"] not in results:
                 raise ValueError(
@@ -534,12 +537,7 @@ def save_results(main_chain, grouping, rule, results, config):
                 for test in groups[region].tests
             ]
         else:
-            group_input = get_group_input(
-                labels == region,
-                main_chain.positions,
-                main_chain.log_prob,
-                config,
-            )
+            group_input = get_group_input(labels, region, main_chain, config)
             pessimistic_weight = get_pessimistic_weight(
                 mass, group_input, config
             )
@@ -594,6 +592,92 @@ def save_results(main_chain, grouping, rule, results, config):
     )
 
 
+def process_regions(main_chain, grouping, config):
+    """
+    Weigh the regions, dividing the small ones as their local chains show.
+
+    Everything after the grouping of the main chain is repeated whenever a
+    small region is divided (see `local_groups.divide_regions()`): right after
+    the local chains first ran, and after their automatic extensions.
+
+    Args:
+        main_chain(MainChain):    The main chain.
+
+        grouping(tuple):    What `walker_groups.find_groups()` returned.
+
+        config:    The command line configuration.
+
+    Returns:
+        (tuple, RegionRule, dict, (Target, dict, str)):
+            The grouping with the labels after the divisions, the rule
+            assigning points to regions, the dropped excursions' share of each
+            large region's positions (see `regions.build_region_rule()`), and
+            the results (see `save_results()`).
+    """
+
+    def make_rule():
+        """Return the rule for the current labels."""
+
+        return build_region_rule(
+            main_chain,
+            {
+                "splits": grouping[2],
+                "coarse_labels": grouping[1],
+                "labels": grouping[0],
+                "excursions": grouping[4],
+            },
+            config,
+        )
+
+    rule, dropped_fractions = make_rule()
+    start_results_file(rule, config)
+    divided = load_divisions(config)
+    searched = {}
+    while True:
+        if divided is not None:
+            grouping = (divided, *grouping[1:])
+            rule, dropped_fractions = make_rule()
+            remove_moved_chains(main_chain, rule, config)
+        # From here on the labels are the regions: excursions in small regions
+        # given to large ones (TEC-161).
+        convergence = test_groups(
+            main_chain, rule.labels, rule.large_regions, config
+        )
+        drop_negligible(
+            main_chain,
+            rule,
+            grouping[:3],
+            {region: test.discard for region, test in convergence[0].items()},
+            config,
+        )
+        declare_converged(main_chain, rule.labels, rule.small_regions, config)
+        small_samples = resolve_small_groups(
+            main_chain, rule.labels, rule, config
+        )[1]
+        divided = divide_regions(
+            main_chain, grouping[0], rule, searched, config
+        )
+        if divided is not None:
+            continue
+        target, reason = finish_target(
+            main_chain,
+            (rule.labels, rule),
+            (*convergence, small_samples),
+            config,
+        )
+        # The chains may have been extended.
+        divided = divide_regions(
+            main_chain, grouping[0], rule, searched, config
+        )
+        if divided is None:
+            return (
+                grouping,
+                rule,
+                dropped_fractions,
+                (target, convergence[0], reason),
+            )
+
+
 def main(config, main_chain=None):
     """
     Find and report the coarse groups of one target's walkers.
@@ -642,32 +726,8 @@ def main(config, main_chain=None):
         plot_main_chain(main_chain, labels, set(), config)
     if not config.local_chains:
         return None
-    rule, dropped_fractions = build_region_rule(
-        main_chain,
-        {
-            "splits": grouping[2],
-            "coarse_labels": grouping[1],
-            "labels": labels,
-            "excursions": grouping[4],
-        },
-        config,
-    )
-    # From here on the labels are the regions: excursions in small regions
-    # given to large ones (TEC-161).
-    labels = rule.labels
-    start_results_file(rule, config)
-    convergence = test_groups(main_chain, labels, rule.large_regions, config)
-    drop_negligible(
-        main_chain,
-        rule,
-        grouping[:3],
-        {region: test.discard for region, test in convergence[0].items()},
-        config,
-    )
-    declare_converged(main_chain, labels, rule.small_regions, config)
-    small_samples = resolve_small_groups(main_chain, labels, rule, config)[1]
-    target, reason = finish_target(
-        main_chain, (labels, rule), (*convergence, small_samples), config
+    grouping, rule, dropped_fractions, (target, groups, reason) = (
+        process_regions(main_chain, grouping, config)
     )
     reason = check_dropped_mass(
         dropped_fractions, target.masses, reason, config
@@ -676,13 +736,13 @@ def main(config, main_chain=None):
         main_chain,
         grouping[:4],
         rule,
-        (target, convergence[0], reason),
+        (target, groups, reason),
         config,
     )
     write_parameters(
         config.postprocess_fname_pattern.format(tic_id=config.tic_id),
         get_parameter_summary(
-            main_chain, (labels, rule), (target, convergence[0]), config
+            main_chain, (rule.labels, rule), (target, groups), config
         ),
         config.convergence_quantiles,
     )

@@ -134,8 +134,6 @@ def _get_config(directory, *options):
             "--thin=1",
             "--local-chains",
             "--num-parallel=8",
-            # The small modes are first cut off together: 17 walkers.
-            "--group-min-split-walkers=2",
             # Each mode is a Gaussian.
             "--bridge-max-components=2",
             "--bridge-mixture-inits=1",
@@ -287,7 +285,11 @@ def _check_starts():
     # The positions are this far inside the edge.
     margin = 1e-5
     walkers = get_starting_walkers(
-        {"positions": positions, "widths": numpy.ones(_num_parameters)},
+        {
+            "positions": positions,
+            "owners": numpy.zeros(3, dtype=int),
+            "widths": numpy.ones(_num_parameters),
+        },
         64,
         rng,
         lambda points: numpy.where(points[:, 1] < margin, 0.0, -numpy.inf),

@@ -160,10 +160,7 @@ class Target:
         """Return where a small region's local chain is."""
 
         return get_group_input(
-            self._grouping[0] == region,
-            self._main_chain.positions,
-            self._main_chain.log_prob,
-            self._config,
+            self._grouping[0], region, self._main_chain, self._config
         )
 
     def get_failed_regions(self):

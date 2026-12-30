@@ -122,12 +122,7 @@ def get_parameter_summary(main_chain, grouping, results, config):
     candidates = [get_best_sample(main_chain.log_prob, blobs)]
     for region in rule.small_regions:
         regions[region], best = get_local_region(
-            get_group_input(
-                labels == region,
-                main_chain.positions,
-                main_chain.log_prob,
-                config,
-            ),
+            get_group_input(labels, region, main_chain, config),
             target.masses[region].weight,
         )
         candidates.append(best)
