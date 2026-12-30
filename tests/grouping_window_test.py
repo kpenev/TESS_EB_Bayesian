@@ -85,7 +85,7 @@ def main():
     for num_centers, early in ((2, positions), (1, positions.copy())):
         if num_centers == 1:
             early[-window:, in_second] -= offset
-        grouping = find_groups(early[-window:], config)
+        grouping = find_groups(early, config, window)
         rule = build_region_rule(
             SimpleNamespace(positions=early),
             {

@@ -107,7 +107,7 @@ def get_details(tic_id, postprocess_fname):
             f"steps, its post-processing {provenance['chain_steps']}."
         )
     window = get_window(main_chain.positions, config.thin)
-    grouping = find_groups(main_chain.positions[-window:], config)
+    grouping = find_groups(main_chain.positions, config, window)
     # The stored labels are the regions: excursions in small regions were
     # given to large ones (TEC-161), so only the other positions must match.
     if not numpy.array_equal(

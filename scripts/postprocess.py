@@ -102,17 +102,6 @@ def parse_command_line(args=None):
         "also do not mix between the halves (walker_mixing.py).",
     )
     parser.add_argument(
-        "--group-min-split-walkers",
-        type=int,
-        default=44,
-        help="Groups with fewer walkers ever in them are not bisected: "
-        "neither half could have ndim + 1 = 22 walkers, and smaller groups "
-        "are found by step 1b. Counted as walkers ever, not present, and "
-        "deliberately below twice --group-min-large-walkers: a gap missed "
-        "here gives a wrong weight silently, while splitting into two small "
-        "halves only costs local chains.",
-    )
-    parser.add_argument(
         "--group-min-large-walkers",
         type=int,
         default=32,
@@ -137,9 +126,10 @@ def parse_command_line(args=None):
         type=float,
         default=1.5,
         help="Within a coarse group, two walkers are linked if their closest "
-        "approach (whitened by the group's covariance) is at most this times "
-        "the larger of their spreads (median distance of a walker's "
-        "positions from their mean).",
+        "approach is at most this times the larger of their spreads (median "
+        "distance of a walker's positions from their mean), whitened by the "
+        "walkers' own covariances or, if they have too few positions, by the "
+        "closest large group's.",
     )
     parser.add_argument(
         "--walker-min-stay-fraction",
@@ -635,7 +625,7 @@ def main(config, main_chain=None):
     )
     window = get_window(main_chain.positions, config.thin)
     # Labels, coarse labels, splits, isolated separations, excursions.
-    grouping = find_groups(main_chain.positions[-window:], config)
+    grouping = find_groups(main_chain.positions, config, window)
     labels = grouping[0]
     for group in range(labels.max() + 1):
         here = labels == group

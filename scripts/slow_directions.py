@@ -101,7 +101,7 @@ def get_slow_directions(points, selected, min_eigenvalue=1e-10):
     return directions
 
 
-def get_correlation_time(positions, lag, max_steps=7000):
+def get_correlation_time(positions, lag, max_steps=7000, in_group=None):
     """
     Return the correlation time of the walkers' slowest direction.
 
@@ -119,9 +119,13 @@ def get_correlation_time(positions, lag, max_steps=7000):
         max_steps(int):    Only every k-th step is used, with the smallest k
             leaving at most about this many.
 
+        in_group(array or None):    Which positions to use, shape (steps,
+            walkers); None for all.
+
     Returns:
         float:    The correlation time in steps; infinity if the positions
-        are too few to compare any that far apart.
+        are too few to compare any that far apart, or do not cover all
+        directions.
 
     Raises:
         ValueError:    If positions a lag apart are not correlated: the
@@ -133,24 +137,80 @@ def get_correlation_time(positions, lag, max_steps=7000):
     if positions.shape[0] <= 2 * lag * stride:
         return numpy.inf
     residuals = numpy.array(positions[::stride], dtype=float)
-    residuals -= residuals.mean(axis=0)
+    used = (
+        numpy.ones(residuals.shape[:2], dtype=bool)
+        if in_group is None
+        else in_group[::stride]
+    )
+    num_pairs = (used[:-lag] & used[lag:]).sum()
+    if num_pairs == 0:
+        return numpy.inf
+    residuals[~used] = 0.0
+    residuals -= residuals.sum(axis=0) / numpy.maximum(
+        used.sum(axis=0), 1
+    ).reshape(-1, 1)
+    # Those not used do not contribute to any sum below.
+    residuals[~used] = 0.0
     num_parameters = residuals.shape[-1]
-    residuals /= residuals.reshape(-1, num_parameters).std(axis=0)
-    early = residuals[:-lag].reshape(-1, num_parameters)
-    late = residuals[lag:].reshape(-1, num_parameters)
-    lagged = early.T @ late / early.shape[0]
+    scale = numpy.sqrt((residuals**2).sum(axis=(0, 1)) / used.sum())
+    if scale.min() == 0:
+        return numpy.inf
+    residuals /= scale
+    lagged = (
+        residuals[:-lag].reshape(-1, num_parameters).T
+        @ residuals[lag:].reshape(-1, num_parameters)
+        / num_pairs
+    )
     residuals = residuals.reshape(-1, num_parameters)
-    correlation = eigh(
-        (lagged + lagged.T) / 2,
-        residuals.T @ residuals / residuals.shape[0],
-        eigvals_only=True,
-    )[-1]
+    covariance = residuals.T @ residuals / used.sum()
+    if numpy.linalg.eigvalsh(covariance)[0] < 1e-10:
+        return numpy.inf
+    correlation = eigh((lagged + lagged.T) / 2, covariance, eigvals_only=True)[
+        -1
+    ]
     if not 0 < correlation < 1:
         raise ValueError(
             f"The largest correlation of positions {lag * stride} steps apart "
             f"is {correlation:.3g}: no correlation time can be measured."
         )
     return -lag * stride / numpy.log(correlation)
+
+
+def count_correlation_times(positions, in_group, lag_fraction=0.05):
+    """
+    Return how many correlation times the walkers of a group spent in it.
+
+    The time comes out too short if walkers hardly explored the group, the
+    more so the more of them there are: chains of 0.2 to 2 times measure as 2
+    with 14 walkers and as 3.5 to 4.5 with 256, and those of 5 as 3.6 and 6.6.
+
+    Args:
+        positions(array):    The walker positions, shape (steps, walkers,
+            parameters).
+
+        in_group(array):    Which of them are in the group, shape (steps,
+            walkers).
+
+        lag_fraction(float):    The lag to measure the correlation time at
+            (see `get_correlation_time()`), as a fraction of the steps in the
+            group.
+
+    Returns:
+        float:    The steps in the group of the walker a typical position
+        belongs to, over the correlation time; 0 if the positions are too few
+        to tell, infinity if they are not correlated.
+    """
+
+    walkers = in_group.any(axis=0)
+    in_group = in_group[:, walkers]
+    stays = in_group.sum(axis=0)
+    num_steps = (stays**2).sum() / stays.sum()
+    try:
+        return num_steps / get_correlation_time(
+            positions[:, walkers], lag_fraction * num_steps, in_group=in_group
+        )
+    except ValueError:
+        return numpy.inf
 
 
 def get_window(positions, thin, num_times=5, lag=10000):

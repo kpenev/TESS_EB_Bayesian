@@ -10,6 +10,7 @@ import logging
 import numpy
 from scipy.sparse.csgraph import connected_components
 
+from slow_directions import count_correlation_times
 from split_boundary import in_second_half
 from split_search import find_gaps
 from walker_distances import get_walker_distances
@@ -223,18 +224,179 @@ def _get_excursions(selected, in_second, split):
     return selected & ~in_second
 
 
-def _find_coarse_groups(positions, config):
+def _test_split(split, halves, chain, in_group):
+    """
+    Decide whether to keep a split and add the reasons to its record.
+
+    Args:
+        split(dict):    The split's record (see `_bisect()`). Its ``mixing``,
+            ``walkers``, ``occupied`` and ``kept`` are set.
+
+        halves((array, array)):    Which positions of the window are in the
+            group split, and which of them in its second half, shape (steps,
+            walkers).
+
+        chain(array):    See `_find_coarse_groups()`.
+
+        in_group(array):    Which positions of the whole chain are in the
+            group split, shape (steps, walkers).
+
+    Returns:
+        array:    Which positions of the whole chain are in the second half,
+        shape (steps, walkers).
+    """
+
+    chain_second = numpy.zeros(in_group.shape, dtype=bool)
+    chain_second[in_group] = in_second_half(
+        split["classifier"], chain[in_group]
+    )
+    selected, in_second = halves
+    in_first = selected & ~in_second
+    split.update(
+        mixing=find_start_discard(in_group, chain_second),
+        walkers=(
+            int(in_first.any(axis=0).sum()),
+            int(in_second.any(axis=0).sum()),
+        ),
+        # A half usually empty is passed through, not a basin: its missing
+        # crossings only say its visitors come from elsewhere.
+        occupied=(
+            float(numpy.median(in_first.sum(axis=1))),
+            float(numpy.median(in_second.sum(axis=1))),
+        ),
+    )
+    split["kept"] = not split["mixing"].mixed and min(split["occupied"]) > 0
+    return chain_second
+
+
+def _get_neighbor_covariances(positions, halves, inherited, min_walkers):
+    """
+    Return the covariance of the large group next to each half of a split.
+
+    Args:
+        positions(array):    All walker positions, shape (steps, walkers,
+            parameters).
+
+        halves([array]):    Which positions are in each half, shape (steps,
+            walkers).
+
+        inherited(array or None):    That of the group split.
+
+        min_walkers(int):    See `is_large()`.
+
+    Returns:
+        [array or None]:    For each half the covariance of the other one if
+        that is large, otherwise that of the group split: a small group next
+        to another says nothing about the widths around it. The group split
+        itself would not do, since the half widens it towards itself.
+    """
+
+    return [
+        (
+            numpy.cov(positions[other].T)
+            if is_large(other, min_walkers)
+            else inherited
+        )
+        for other in reversed(halves)
+    ]
+
+
+def has_explored(positions, in_group, group, min_times=5):
+    """
+    Return whether the walkers moved enough to tell a gap from slow walkers.
+
+    Walkers that moved over only a small part of their group leave empty
+    space between them, which looks the same as gaps.
+
+    Args:
+        positions(array):    The walker positions, shape (steps, walkers,
+            parameters).
+
+        in_group(array):    Which of them are in the group, shape (steps,
+            walkers).
+
+        group(int):    The group (for the log).
+
+        min_times(float):    How many correlation times they must cover (as
+            many as `slow_directions.get_window()` finds the groups from).
+
+    Returns:
+        bool:    Whether they do.
+    """
+
+    num_times = count_correlation_times(positions, in_group)
+    if num_times < min_times:
+        _logger.info(
+            "The walkers of group %d cover only %.1f correlation times.",
+            group,
+            num_times,
+        )
+    return num_times >= min_times
+
+
+def _search_splits(chain, groups, window, rng, config):
+    """
+    Test the splits of a group in order, until one is kept.
+
+    A small group is only searched if its walkers moved enough (see
+    `has_explored()`); otherwise its local chain has to show the gaps.
+
+    Args:
+        chain(array):    See `_find_coarse_groups()`.
+
+        groups((array, int)):    The group of each position of the whole
+            chain, shape (steps, walkers), and the group to split.
+
+        window(int):    See `_find_coarse_groups()`.
+
+        rng(numpy.random.Generator):    See `_bisect()`.
+
+        config:    The command line configuration.
+
+    Yields:
+        dict:    The record of each split tested (see `_test_split()`), with
+        ``in_second`` giving which positions of the whole chain are in its
+        second half, shape (steps, walkers).
+    """
+
+    in_group = groups[0] == groups[1]
+    selected = in_group[-window:]
+    if selected.any(axis=0).sum() < 2 or not (
+        is_large(selected, config.group_min_large_walkers)
+        or has_explored(chain[-window:], selected, groups[1])
+    ):
+        return
+    splits, lowest_dip = _bisect(chain[-window:], selected, rng, config)
+    if not splits:
+        _logger.info(
+            "Group %d is not split: the lowest dip is %.3f.",
+            groups[1],
+            lowest_dip,
+        )
+    for split in splits:
+        split["in_second"] = _test_split(
+            split, (selected, split["in_second"]), chain, in_group
+        )
+        yield split
+        if split["kept"]:
+            return
+
+
+def _find_coarse_groups(chain, window, config):
     """
     Return the coarse group of every walker position (step 1a of TEC-142).
 
     Groups are bisected recursively by planes at the gaps between their
     walkers, if there are any (see `split_search.py`). Of these splits, in the
     order of `_order_splits()`, the first between whose halves walkers do not
-    mix (see `walker_mixing.py`) is kept. Trying the next split if walkers mix
+    mix (see `walker_mixing.py`) is kept. The gaps are searched in the last
+    ``window`` steps, but the mixing is tested on the whole chain: showing it
+    takes about 13 correlation times across the gap, more than the window
+    holds. Trying the next split if walkers mix
     matters: otherwise a split they mix across could hide one they do not. A
-    group with no such split is not tried again. A few isolated walkers may be
-    too small a part of a group to be found this way;
-    `_find_isolated_walkers()` catches them.
+    group with no such split is not tried again. Walkers that hardly move
+    leave no density of moves to find gaps in; `_find_isolated_walkers()`
+    separates them.
 
     Whether the smaller half holds one stuck walker or a real group makes no
     difference: small groups that cannot matter are dropped once the weights
@@ -248,15 +410,17 @@ def _find_coarse_groups(positions, config):
     2026-12-03 on occupied halves).
 
     Args:
-        positions(array):    The walker positions after the burn-in, shape
+        chain(array):    The walker positions after the burn-in, shape
             (steps, walkers, parameters).
+
+        window(int):    How many of the last steps to find the groups from.
 
         config:    The command line configuration (the ``group_*`` options
             and ``seed``).
 
     Returns:
-        (array, [dict]):
-            The group of each position, shape (steps, walkers), and a
+        (array, [dict], dict):
+            The group of each position in the window, shape (steps, walkers), a
             record of each split tested for mixing, with the entries of
             `_bisect()` other than ``in_second`` and: ``group``: the group
             split; ``new_group``: the group of its second half; ``walkers``:
@@ -269,65 +433,86 @@ def _find_coarse_groups(positions, config):
             of the last large group its halves were cut from, the group split
             if it is large (see `get_volumes_before_cuts()`). Replaying
             the kept splits in order, each classifying the points currently
-            in its group, reproduces the labels.
+            in its group, reproduces the labels. Last, by group, the
+            covariance of the closest large group up the tree of splits (see
+            `_get_neighbor_covariances()`), or None if there is none.
     """
 
     rng = numpy.random.default_rng(config.seed)
-    labels = numpy.zeros(positions.shape[:2], dtype=int)
+    chain_labels = numpy.zeros(chain.shape[:2], dtype=int)
     num_groups = 1
     # The log volume of the last large group each group was cut from.
     log_volumes = {}
+    neighbors = {0: None}
     pending = [0]
     tested = []
     while pending:
         group = pending.pop()
-        selected = labels == group
-        if selected.any(axis=0).sum() < config.group_min_split_walkers:
-            continue
-        splits, lowest_dip = _bisect(positions, selected, rng, config)
-        if not splits:
-            _logger.info(
-                "Group %d is not split: the lowest dip is %.3f.",
-                group,
-                lowest_dip,
-            )
-        for split in splits:
-            in_second = split.pop("in_second")
-            split["mixing"] = find_start_discard(selected, in_second)
-            split.update(
-                group=group,
-                new_group=num_groups,
-                walkers=(
-                    int((selected & ~in_second).any(axis=0).sum()),
-                    int(in_second.any(axis=0).sum()),
-                ),
-                # A half usually empty is passed through, not a basin: its
-                # missing crossings only say its visitors come from elsewhere.
-                occupied=(
-                    float(numpy.median((selected & ~in_second).sum(axis=1))),
-                    float(numpy.median(in_second.sum(axis=1))),
-                ),
-            )
-            split["kept"] = (
-                not split["mixing"].mixed and min(split["occupied"]) > 0
-            )
+        selected = chain_labels[-window:] == group
+        for split in _search_splits(
+            chain, (chain_labels, group), window, rng, config
+        ):
+            chain_second = split.pop("in_second")
+            in_second = chain_second[-window:]
+            split.update(group=group, new_group=num_groups)
             split["excursions"] = _get_excursions(selected, in_second, split)
             tested.append(split)
             if split["kept"]:
                 if not log_volumes or is_large(
                     selected, config.group_min_large_walkers
                 ):
-                    log_volumes[group] = get_log_volume(positions[selected])
+                    log_volumes[group] = get_log_volume(
+                        chain[-window:][selected]
+                    )
                 split["log_volume"] = log_volumes[group]
                 log_volumes[num_groups] = log_volumes[group]
-                labels[in_second] = num_groups
+                neighbors[group], neighbors[num_groups] = (
+                    _get_neighbor_covariances(
+                        chain[-window:],
+                        [selected & ~in_second, in_second],
+                        neighbors[group],
+                        config.group_min_large_walkers,
+                    )
+                )
+                chain_labels[chain_second] = num_groups
                 pending.extend((group, num_groups))
                 num_groups += 1
-                break
-    return labels, tested
+    return chain_labels[-window:], tested, neighbors
 
 
-def _find_isolated_sets(walker_positions, coarse_group, rng, config):
+def _get_fallback_covariance(positions, labels, group, neighbors, config):
+    """
+    Return the covariance to use for a group's walkers that hardly move.
+
+    Args:
+        positions(array):    The walker positions, shape (steps, walkers,
+            parameters).
+
+        labels(array):    The coarse group of each position, shape (steps,
+            walkers).
+
+        group(int):    The coarse group.
+
+        neighbors(dict):    See `_find_coarse_groups()`.
+
+        config:    The command line configuration
+            (``group_min_large_walkers``).
+
+    Returns:
+        array:    The covariance of the group itself if it is large, otherwise
+        of the closest large group up the tree of splits, or if there is
+        none, of the group with the most positions.
+    """
+
+    in_group = labels == group
+    if not is_large(in_group, config.group_min_large_walkers):
+        if neighbors[group] is not None:
+            return neighbors[group]
+        in_group = labels == numpy.argmax(numpy.bincount(labels.ravel()))
+    return numpy.cov(positions[in_group].T)
+
+
+def _find_isolated_sets(walker_positions, coarse_group, fallback, rng, config):
     """
     Return the linked sets among the walkers of one coarse group.
 
@@ -338,6 +523,8 @@ def _find_isolated_sets(walker_positions, coarse_group, rng, config):
             each of its walkers, one per row.
 
         coarse_group(int):    The coarse group (for the log).
+
+        fallback(array):    See `_get_fallback_covariance()`.
 
         rng(numpy.random.Generator):    Chooses the positions used.
 
@@ -351,7 +538,11 @@ def _find_isolated_sets(walker_positions, coarse_group, rng, config):
     """
 
     distances = get_walker_distances(
-        walker_positions, rng, config.walker_max_points
+        walker_positions,
+        rng,
+        config.walker_max_points,
+        fallback,
+        config.bridge_samples_per_parameter * walker_positions[0].shape[1],
     )
     walker_set = connected_components(
         distances <= config.walker_link_factor, directed=False
@@ -376,13 +567,12 @@ def _find_isolated_sets(walker_positions, coarse_group, rng, config):
     ]
 
 
-def _find_isolated_walkers(positions, labels, config):
+def _find_isolated_walkers(positions, labels, neighbors, config):
     """
     Give each set of walkers isolated within its coarse group its own group.
 
-    Step 1b: within each coarse group (`_find_coarse_groups()`), its walkers'
-    positions in it are whitened by the group's own covariance, and two
-    walkers are linked if their closest approach (see
+    Step 1b: within each coarse group (`_find_coarse_groups()`), two walkers
+    are linked if the closest approach of their positions in it (see
     `get_walker_distances()`) is at most ``config.walker_link_factor`` times
     the larger of their spreads. Walkers that never exchanged never came
     within each other's range of motion, so each linked set (single linkage)
@@ -393,7 +583,8 @@ def _find_isolated_walkers(positions, labels, config):
     catches the one or few walkers far from everyone else that bisection
     cannot split off, walkers each stuck in its own hole (even when many of
     them make up a coarse group), and any large group bisection missed (e.g.
-    one no plane separates from the rest).
+    one no plane separates from the rest). Groups whose walkers moved too
+    little to tell are left whole (see `has_explored()`).
 
     Args:
         positions(array):    The walker positions, shape (steps, walkers,
@@ -402,9 +593,12 @@ def _find_isolated_walkers(positions, labels, config):
         labels(array):    The coarse group of each position, shape (steps,
             walkers).
 
+        neighbors(dict):    See `_find_coarse_groups()`.
+
         config:    The command line configuration (``walker_link_factor``,
             ``walker_max_points``, ``walker_min_stay_fraction``,
-            ``group_min_large_walkers`` and ``seed``).
+            ``group_min_large_walkers``, ``bridge_samples_per_parameter``: how
+            many positions per parameter a covariance needs, and ``seed``).
 
     Returns:
         (array, [dict], array):
@@ -423,11 +617,16 @@ def _find_isolated_walkers(positions, labels, config):
     for coarse_group in range(labels.max() + 1):
         in_group = labels == coarse_group
         walkers = numpy.flatnonzero(in_group.any(axis=0))
-        if walkers.size < 2:
+        if walkers.size < 2 or not has_explored(
+            positions, in_group, coarse_group
+        ):
             continue
         for members, separation in _find_isolated_sets(
             [positions[in_group[:, walker], walker] for walker in walkers],
             coarse_group,
+            _get_fallback_covariance(
+                positions, labels, coarse_group, neighbors, config
+            ),
             rng,
             config,
         ):
@@ -486,20 +685,24 @@ def _log_isolated(isolated):
         )
 
 
-def find_groups(positions, config):
+def find_groups(chain, config, window=None):
     """
     Return the group of every walker position, logging how it was found.
 
     Args:
-        positions(array):    The walker positions after the burn-in, shape
+        chain(array):    The walker positions after the burn-in, shape
             (steps, walkers, parameters).
 
         config:    The command line configuration (the ``group_*`` and
             ``walker_*`` options, ``seed`` and ``thin``).
 
+        window(int):    How many of the last steps to find the groups from (see
+            `_find_coarse_groups()`), all if None.
+
     Returns:
         (array, array, [dict], dict, array):
-            The group of each position, shape (steps, walkers), its coarse
+            The group of each position in the window, shape (steps,
+            walkers), its coarse
             group (before isolated walkers got their own groups), the record
             of each split tested (see `_find_coarse_groups()`), the closest
             approach of each isolated group's walkers to the other
@@ -511,7 +714,11 @@ def find_groups(positions, config):
             in small regions (TEC-161).
     """
 
-    coarse_labels, splits = _find_coarse_groups(positions, config)
+    if window is None:
+        window = len(chain)
+    coarse_labels, splits, neighbors = _find_coarse_groups(
+        chain, window, config
+    )
     for split in splits:
         _logger.info(
             "Split of group %d (%d | %d walkers ever): dip %.2g, %.2g wide, "
@@ -533,7 +740,7 @@ def find_groups(positions, config):
             _describe_outcome(split, config.thin),
         )
     labels, isolated, excursions = _find_isolated_walkers(
-        positions, coarse_labels, config
+        chain[-window:], coarse_labels, neighbors, config
     )
     for split in splits:
         if split["excursions"] is not None:
