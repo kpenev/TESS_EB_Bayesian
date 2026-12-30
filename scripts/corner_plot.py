@@ -160,7 +160,7 @@ def plot_groups(labels, plot_data, ranges, notes, config):
     limits = list(zip(limits[..., 0].min(axis=0), limits[..., 1].max(axis=0)))
     figure = None
     legend_handles = []
-    for group in range(flat_labels.max() + 1):
+    for group in numpy.unique(flat_labels).tolist():
         in_group = flat_labels == group
         samples = plot_data.get(group, plot_data[None][in_group])
         style = (
