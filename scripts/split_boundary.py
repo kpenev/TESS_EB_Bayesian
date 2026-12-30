@@ -1,15 +1,34 @@
 """
-Whether the two halves of a step 1a split have a gap, and where (TEC-164).
+Where along a line a group of walker positions has gaps (TEC-164).
 
-A split's direction comes from a 2-means run: the line joining its centers.
-Its boundary is a plane across that line, like 2-means's, but not
-necessarily halfway: 2-means puts it at the midpoint, which can be in the
-tail of a large, wide half even when a clean gap lies nearer the other. The
-plane goes where walkers cross least for the number of positions beyond it,
-if that is rare enough to be a gap (see `place_boundary()`).
+A gap is a place that walkers rarely move across. How rarely is measured by
+the density of their moves: the time a walker spends at a position is spread
+evenly over the paths of its moves to and from that position. So a move adds
+the time it accounts for divided by its length to the density everywhere
+between its ends, and the density at a plane is the number of moves across it,
+each weighted that way. Unlike a density of the positions, it needs no bins or
+kernel, and it is not zero between two places that walkers keep jumping
+between. The time of a walker that never moves counts where the walker is.
 """
 
+from collections import namedtuple
+
 import numpy
+
+Gap = namedtuple("Gap", ["offset", "dip", "width"])
+Gap.__doc__ = """
+Where a line crosses the lowest density of moves between two sides of a group.
+
+Attributes:
+    offset(float):    Where the boundary goes along the line (see `project()`).
+
+    dip(float):    The lowest density relative to that typical of the sides
+        (see `find_gap()`).
+
+    width(float):    How long the stretch around the boundary with a density
+        below the limit is, as a fraction of the distance between the two ends
+        of the line; 0 if there is none, so no gap.
+"""
 
 
 def project(points, centers, block_size=100000):
@@ -47,10 +66,10 @@ def in_second_half(classifier, points):
 
     Args:
         classifier(dict):    The split's ``classifier`` (see
-            `walker_groups._bisect()`): the 2-means run (``kmeans``), whose
-            centers give the direction, the ``mean`` and ``scale`` that
-            standardize points for it, and the boundary's ``offset`` along
-            the line between the centers (see `project()`).
+            `walker_groups._bisect()`): the two ends of the ``line`` across
+            which the boundary is, the ``mean`` and ``scale`` that standardize
+            points for it, and the boundary's ``offset`` along the line (see
+            `project()`).
 
         points(array):    The points, one per row.
 
@@ -61,202 +80,290 @@ def in_second_half(classifier, points):
     return (
         project(
             (points - classifier["mean"]) / classifier["scale"],
-            classifier["kmeans"].cluster_centers_,
+            classifier["line"],
         )
         > classifier["offset"]
     )
 
 
-def _count_crossings(offsets, selected):
+class Moves:
     """
-    Return the positions in order along the line and the crossings between.
+    The moves of walkers within a group.
 
-    Args:
-        offsets(array):    The offset of each of the group's positions along
-            the line (see `project()`), in the order of the true entries of
+    A walker that never moves has one, from its position to itself: otherwise
+    nothing would show that there is a walker beyond a gap.
+
+    Attributes:
+        first(array):    The row of the position each move starts from.
+
+        last(array):    The row of the position it ends at.
+
+        time(array):    The time it accounts for: half of the steps spent at
+            each of the two positions.
+    """
+
+    def __init__(self, first, last, time):
+        """Set the attributes (see the class)."""
+
+        self.first = first
+        self.last = last
+        self.time = time
+
+    @classmethod
+    def find(cls, positions, selected):
+        """
+        Return the moves between the positions of a group.
+
+        Args:
+            positions(array):    All walker positions, shape (steps, walkers,
+                parameters).
+
+            selected(array):    Which positions are in the group, shape
+                (steps, walkers). A move has both its ends in the group.
+
+        Returns:
+            Moves:    The moves, with rows in the order of the true entries of
             ``selected``.
+        """
 
-        selected(array):    Which positions are in the group, shape (steps,
-            walkers).
-
-    Returns:
-        (array, array):    The sorted offsets, and for each but the last the
-        number of moves of walkers (from one step to the next, within the
-        group) across a plane right after it. Right only for planes between
-        different offsets.
-    """
-
-    order = numpy.argsort(offsets)
-    in_order = numpy.empty(order.size, dtype=int)
-    in_order[order] = numpy.arange(order.size)
-    ranks = numpy.empty(selected.shape, dtype=int)
-    ranks[selected] = in_order
-    moved = selected[:-1] & selected[1:]
-    ends = ranks[:-1][moved], ranks[1:][moved]
-    # A move crosses every plane between its ends: those at or after the lower
-    # end and before the upper one.
-    changes = numpy.bincount(
-        numpy.minimum(*ends), minlength=offsets.size
-    ) - numpy.bincount(numpy.maximum(*ends), minlength=offsets.size)
-    return offsets[order], numpy.cumsum(changes)[:-1]
-
-
-def _get_crossing_ratios(crossings, separate, planes):
-    """
-    Return how rarely each plane is crossed compared to its larger half.
-
-    The crossing rate of a plane is the number of crossings per position in
-    the smaller half. Within one mode it is lowest at the mode's center, where
-    the smaller half is largest. So a plane is compared to the crossing rate
-    at the center of its larger half: the plane at the median of the larger
-    half's positions, counting only those as its halves. The ratio is about 1
-    or more for planes within one mode, and near 0 for a gap that walkers
-    rarely cross.
-
-    Args:
-        crossings(array):    The crossings of the plane after each position in
-            order along the line but the last (see `_count_crossings()`).
-
-        separate(array):    Whether each plane is between different offsets.
-
-        planes(array):    The (indices of the) planes to return.
-
-    Returns:
-        array:    The ratio of each of ``planes``; infinity if its larger half's
-        center is never crossed.
-    """
-
-    in_first = planes + 1
-    in_second = crossings.size + 1 - in_first
-    first_is_larger = in_first >= in_second
-    larger = numpy.where(first_is_larger, in_first, in_second)
-    # The larger half's positions start here in the order along the line.
-    start = numpy.where(first_is_larger, 0, in_first)
-    # The last plane between different offsets up to the median.
-    center = numpy.maximum.accumulate(
-        numpy.where(separate, numpy.arange(separate.size), -1)
-    )[start + larger // 2 - 1]
-    before_center = center + 1 - start
-    center_half = numpy.minimum(before_center, larger - before_center)
-    valid = center_half > 0
-    valid[valid] = crossings[center[valid]] > 0
-    ratios = numpy.full(planes.size, numpy.inf)
-    ratios[valid] = (
-        crossings[planes[valid]]
-        / numpy.minimum(in_first, in_second)[valid]
-        * center_half[valid]
-        / crossings[center[valid]]
-    )
-    return ratios
-
-
-def _find_ties(crossings, smaller, ratios):
-    """
-    Return which planes are crossed as rarely as the one with lowest ratio.
-
-    The numbers of crossings can be small, so a plane ties with the one with
-    the lowest ratio if its number of crossings is above what the crossing
-    rate of that one gives for its smaller half by at most twice the Poisson
-    noise (of the difference).
-
-    Args:
-        crossings(array):    The number of crossings of each plane.
-
-        smaller(array):    The number of positions in its smaller half.
-
-        ratios(array):    Its crossing ratio (see `_get_crossing_ratios()`).
-
-    Returns:
-        array:    Whether each plane ties (always for the lowest one).
-    """
-
-    lowest = ratios.argmin()
-    expected = crossings[lowest] * smaller / smaller[lowest]
-    return crossings - expected <= 2.0 * numpy.sqrt(crossings + expected)
-
-
-def _find_widest_stretch(planes, candidates, starts, ends):
-    """
-    Return the ends of the widest stretch of the line without other planes.
-
-    Args:
-        planes(array):    The planes (indices) that may be in the stretch,
-            sorted.
-
-        candidates(array):    All planes considered, sorted.
-
-        starts(array):    The offset of the position before each plane.
-
-        ends(array):    The offset of the position after each plane.
-
-    Returns:
-        (float, float):    Where the stretch starts and ends.
-    """
-
-    places = numpy.searchsorted(candidates, planes)
-    stretches = numpy.split(
-        planes, numpy.flatnonzero(numpy.diff(places) > 1) + 1
-    )
-    return max(
-        ((starts[stretch[0]], ends[stretch[-1]]) for stretch in stretches),
-        key=lambda stretch: stretch[1] - stretch[0],
-    )
-
-
-def place_boundary(points, selected, centers, max_crossing_ratio):
-    """
-    Return where a split's boundary goes, if there is a gap between its halves.
-
-    Of the planes between the two halves' means, those crossed rarely enough
-    for a gap are allowed: their crossing ratio (see
-    `_get_crossing_ratios()`) is below ``max_crossing_ratio``. The boundary
-    goes to the middle of the widest stretch of the line with only allowed
-    planes that tie with the lowest ratio (see `_find_ties()`): a sliver
-    within a group of walkers that barely move may happen to be crossed less
-    than a wide gap (TEC-164 comment of 2026-12-17).
-
-    Args:
-        points(array):    The group's standardized positions, one per row, in
-            the order of the true entries of ``selected``.
-
-        selected(array):    Which positions are in the group, shape (steps,
-            walkers).
-
-        centers(array):    The means of the two halves (the 2-means run's
-            centers).
-
-        max_crossing_ratio(float):    The crossing ratio below which there is
-            a gap.
-
-    Returns:
-        (float or None, float):    The boundary's offset along the line (see
-        `project()`), between 0 and 1, or None if there is no gap; and the
-        lowest crossing ratio between the means (infinity if no plane is
-        between them).
-    """
-
-    offsets, crossings = _count_crossings(project(points, centers), selected)
-    separate = offsets[1:] > offsets[:-1]
-    starts = numpy.maximum(offsets[:-1], 0.0)
-    ends = numpy.minimum(offsets[1:], 1.0)
-    candidates = numpy.flatnonzero(separate & (ends > starts))
-    if candidates.size == 0:
-        return None, numpy.inf
-    ratios = _get_crossing_ratios(crossings, separate, candidates)
-    lowest_ratio = float(ratios.min())
-    if not lowest_ratio < max_crossing_ratio:
-        return None, lowest_ratio
-    start, end = _find_widest_stretch(
-        candidates[
-            (ratios < max_crossing_ratio)
-            & _find_ties(
-                crossings[candidates],
-                numpy.minimum(candidates + 1, offsets.size - 1 - candidates),
-                ratios,
+        num_steps = selected.shape[0]
+        rows = numpy.full(selected.shape, -1)
+        rows[selected] = numpy.arange(selected.sum())
+        moves = [(numpy.zeros(0, dtype=int),) * 2 + (numpy.zeros(0),)]
+        for walker in range(selected.shape[1]):
+            path = positions[:, walker]
+            # The step at which the walker arrives at each of its positions.
+            arrivals = numpy.concatenate(
+                [
+                    [0],
+                    numpy.flatnonzero((path[1:] != path[:-1]).any(axis=1)) + 1,
+                ]
             )
-        ],
-        candidates,
-        starts,
-        ends,
+            stays = numpy.diff(arrivals, append=num_steps).astype(float)
+            visited = rows[arrivals, walker]
+            if arrivals.size == 1:
+                stays, visited = stays.repeat(2), visited.repeat(2)
+            within = (visited[:-1] >= 0) & (visited[1:] >= 0)
+            moves.append(
+                (
+                    visited[:-1][within],
+                    visited[1:][within],
+                    (0.5 * (stays[:-1] + stays[1:]))[within],
+                )
+            )
+        return cls(*(numpy.concatenate(parts) for parts in zip(*moves)))
+
+    def sample(self, points, rng, max_moves=200000):
+        """
+        Return random moves and the points at their ends only.
+
+        The walkers that never move are always included.
+
+        Args:
+            points(array):    The group's points, one per row.
+
+            rng(numpy.random.Generator):    Chooses the moves.
+
+            max_moves(int):    How many to choose (all if there are fewer).
+
+        Returns:
+            (Moves, array):    The moves, and the points their rows refer to.
+        """
+
+        moving = self.first != self.last
+        chosen = numpy.flatnonzero(moving)
+        if chosen.size > max_moves:
+            chosen = rng.choice(chosen, max_moves, replace=False)
+        chosen = numpy.concatenate([chosen, numpy.flatnonzero(~moving)])
+        rows = numpy.arange(chosen.size)
+        return (
+            Moves(
+                rows,
+                numpy.where(moving[chosen], rows + chosen.size, rows),
+                self.time[chosen],
+            ),
+            points[numpy.concatenate([self.first[chosen], self.last[chosen]])],
+        )
+
+    def get_density(self, offsets, places):
+        """
+        Return the density of the moves at places along a line.
+
+        Args:
+            offsets(array):    The offset along the line of each of the
+                group's positions (see `project()`).
+
+            places(array):    Where to find the density: equally spaced
+                offsets.
+
+        Returns:
+            array:    The time per unit of length at each place.
+        """
+
+        spacing = places[1] - places[0]
+        ends = offsets[self.first], offsets[self.last]
+        # So that a walker that never moves counts at one place.
+        margin = numpy.where(self.first == self.last, 0.5 * spacing, 0.0)
+        lower = numpy.minimum(*ends) - margin
+        upper = numpy.maximum(*ends) + margin
+        contributions = self.time / numpy.maximum(upper - lower, 1e-6 * spacing)
+        # The number of moves over each place, and their contributions.
+        changes = numpy.zeros((2, places.size + 1))
+        for end, sign in ((lower, 1.0), (upper, -1.0)):
+            # The first place at or after the end.
+            index = numpy.clip(
+                numpy.ceil((end - places[0]) / spacing), 0, places.size
+            ).astype(int)
+            changes[0] += sign * numpy.bincount(
+                index, minlength=places.size + 1
+            )
+            changes[1] += sign * numpy.bincount(
+                index, contributions, places.size + 1
+            )
+        num_moves, density = numpy.cumsum(changes, axis=1)[:, :-1]
+        # Rounding leaves the sum of contributions slightly off zero.
+        return numpy.where(num_moves > 0, numpy.maximum(density, 0.0), 0.0)
+
+
+def _get_lower_peaks(density):
+    """Return the lower of the highest densities up to and from each place."""
+
+    return numpy.minimum(
+        numpy.maximum.accumulate(density),
+        numpy.maximum.accumulate(density[::-1])[::-1],
     )
-    return float(0.5 * (start + end)), lowest_ratio
+
+
+def _find_minima(density, max_ratio):
+    """
+    Return the separate minima of the density (see `find_dips()`).
+
+    Args:
+        density(array):    The density at each place along a line.
+
+        max_ratio(float):    See `find_dips()`.
+
+    Returns:
+        [int]:    The index of the place of each minimum.
+    """
+
+    minima = []
+    pending = [(0, density.size)]
+    while pending:
+        start, stop = pending.pop()
+        peaks = _get_lower_peaks(density[start:stop])
+        ratios = numpy.full(stop - start, numpy.inf)
+        numpy.divide(density[start:stop], peaks, out=ratios, where=peaks > 0)
+        if ratios.min() > max_ratio:
+            continue
+        lowest = numpy.flatnonzero(ratios == ratios.min())
+        middle = start + int(lowest[lowest.size // 2])
+        minima.append(middle)
+        pending.extend(((start, middle + 1), (middle, stop)))
+    return minima
+
+
+def find_dips(moves, offsets, max_ratio=0.5, width=0.05, num_places=801):
+    """
+    Return the separate dips of the density of moves between a line's ends.
+
+    These are only places from which to look for a gap, so the limit on their
+    depth is loose. The deepest is found first, then the deepest on each side
+    of it, and so on.
+
+    Args:
+        moves(Moves):    The moves in the group.
+
+        offsets(array):    The offset along the line of each of the group's
+            positions, 0 for the first and 1 for the last.
+
+        max_ratio(float):    The largest ratio of the density at a dip to the
+            highest one on either side of it.
+
+        width(float):    The density is averaged over this much of the line.
+
+        num_places(int):    The number of places at which to find it.
+
+    Returns:
+        [(float, float)]:    The offset of each dip, and the ratio of its
+        density to the lower of the highest densities on the two sides of it.
+    """
+
+    places = numpy.linspace(0.0, 1.0, num_places)
+    num_averaged = max(1, round(width * (num_places - 1)))
+    density = numpy.convolve(
+        moves.get_density(offsets, places),
+        numpy.full(num_averaged, 1.0 / num_averaged),
+        "same",
+    )
+    dips = _find_minima(density, max_ratio)
+    peaks = _get_lower_peaks(density)
+    return [
+        (float(places[dip]), float(density[dip] / peaks[dip])) for dip in dips
+    ]
+
+
+def _get_typical_density(moves, offsets, side):
+    """Return the median density in the middle half of one side of a line."""
+
+    ends = numpy.quantile(offsets[side], [0.25, 0.75])
+    if ends[0] == ends[1]:
+        return numpy.inf
+    return float(
+        numpy.median(moves.get_density(offsets, numpy.linspace(*ends, 51)))
+    )
+
+
+def find_gap(moves, offsets, max_dip, min_positions=200):
+    """
+    Return the gap between the two sides of a group along a line.
+
+    The density of moves is averaged over a tenth of the distance between the
+    ends of the line, and divided by that typical of the sparser side (the
+    median over the middle half of its positions). There is a gap where this
+    is below ``max_dip``. The boundary goes to the middle of the widest such
+    stretch.
+
+    Args:
+        moves(Moves):    The moves in the group.
+
+        offsets(array):    The offset along the line of each of the group's
+            positions, 0 and 1 at the centers of the two sides.
+
+        max_dip(float):    The limit on the relative density.
+
+        min_positions(int):    The fewest positions a side must have.
+
+    Returns:
+        Gap or None:    The gap, with a zero width and the lowest density if it
+        is above the limit; None if a side has too few positions.
+    """
+
+    # The averages are over 101 places: 100 intervals of a thousandth.
+    places = numpy.linspace(-0.05, 1.05, 1101)
+    totals = numpy.cumsum(moves.get_density(offsets, places))
+    totals = numpy.concatenate([[0.0], totals])
+    density = (totals[101:] - totals[:-101]) / 101
+    places = places[50:-50]
+    lowest = numpy.flatnonzero(density == density.min())
+    offset = float(places[lowest[lowest.size // 2]])
+    in_second = offsets > offset
+    if min(in_second.sum(), (~in_second).sum()) < min_positions:
+        return None
+    # A side whose walkers never move has no typical density: the other counts.
+    typical = [
+        _get_typical_density(moves, offsets, side)
+        for side in (~in_second, in_second)
+    ]
+    density /= min((value for value in typical if value > 0), default=numpy.inf)
+    edges = numpy.flatnonzero(
+        numpy.diff(density < max_dip, prepend=False, append=False)
+    ).reshape(-1, 2)
+    if edges.size == 0:
+        return Gap(offset, float(density.min()), 0.0)
+    start, stop = edges[numpy.argmax(edges[:, 1] - edges[:, 0])]
+    return Gap(
+        float(0.5 * (places[start] + places[stop - 1])),
+        float(density[start:stop].min()),
+        float((stop - start) * (places[1] - places[0])),
+    )

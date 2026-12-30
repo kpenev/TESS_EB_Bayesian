@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Validate split boundaries placed where walkers cross least on TIC 3816260.
+Validate split boundaries placed at gaps between walkers on TIC 3816260.
 
 The case that motivated TEC-164: 1a split region 0 from region 2 at the
 2-means midpoint, inside mode 2's tail, so region 0 held positions of
@@ -17,9 +17,8 @@ check the criteria fixed beforehand (TEC-164 comment of 2026-12-16):
     their labels.
 6.  Every other change is reported, not judged.
 
-First the grouping is redone with every boundary at its 2-means midpoint
-(the code before TEC-164); it must reproduce the stored regions, so that the
-comparison is with what the stored results were built on.
+The comparison is with the stored regions, so it only means something while
+the stored results are from before TEC-164 (boundaries at 2-means midpoints).
 
 Run from scripts/ with the scripts directory added to PYTHONPATH; needs the
 target's samples and post-processing files.
@@ -29,7 +28,6 @@ from collections import Counter
 import logging
 import sys
 from time import perf_counter
-from unittest.mock import patch
 
 import h5py
 import numpy
@@ -37,8 +35,6 @@ import numpy
 from main_chain import MainChain
 from paths import postprocess as postprocess_fname
 from postprocess import (
-    find_discarded_groups,
-    get_move_rates,
     parse_command_line,
 )
 from postprocess_results import read_results
@@ -79,20 +75,14 @@ def report(name, passed, detail):
 def regroup(main_chain, config):
     """Return the grouping and the region rule, as post-processing makes."""
 
-    grouping = find_groups(main_chain.positions, main_chain.log_prob, config)
-    discarded = find_discarded_groups(
-        grouping[0],
-        get_move_rates(main_chain.backend, config.burn_in),
-        config,
-    ).union(grouping[3])
+    grouping = find_groups(main_chain.positions, config)
     rule = build_region_rule(
         main_chain,
         {
             "splits": grouping[2],
             "coarse_labels": grouping[1],
             "labels": grouping[0],
-            "discarded": discarded,
-            "excursions": grouping[5],
+            "excursions": grouping[4],
         },
         config,
     )[0]
@@ -115,7 +105,7 @@ def get_empty_stretch(split, positions, selected):
     classifier = split["classifier"]
     offsets = project(
         (positions[selected] - classifier["mean"]) / classifier["scale"],
-        classifier["kmeans"].cluster_centers_,
+        classifier["line"],
     )
     edges = numpy.unique(
         numpy.concatenate(([0.0, 1.0], offsets[(offsets > 0) & (offsets < 1)]))
@@ -217,18 +207,12 @@ def main():
         main_chain.backend.iteration,
     )
     loaded = perf_counter()
-    with patch("walker_groups.place_boundary", return_value=0.5):
-        old_rule = regroup(main_chain, config)[1]
-    regrouped = perf_counter()
-    if not numpy.array_equal(old_rule.labels, numpy.asarray(stored["labels"])):
-        sys.exit("The midpoint regrouping differs from the stored regions.")
     grouping, rule = regroup(main_chain, config)
     print(
-        f"Times: loading {loaded - start:.0f} s, midpoint regrouping "
-        f"{regrouped - loaded:.0f} s, regrouping "
-        f"{perf_counter() - regrouped:.0f} s."
+        f"Times: loading {loaded - start:.0f} s, regrouping "
+        f"{perf_counter() - loaded:.0f} s."
     )
-    results = check_walkers(old_rule.labels, rule.labels)
+    results = check_walkers(numpy.asarray(stored["labels"]), rule.labels)
     results.extend(
         check_split(
             grouping,

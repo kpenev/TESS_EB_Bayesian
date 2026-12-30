@@ -267,17 +267,23 @@ def write_results(fname, provenance, labels, regions, budget):
         provenance(dict):    The root's attributes: ``tic_id``,
             ``chain_file``, ``chain_steps`` (the chain's length when
             post-processed), ``burn_in``, ``thin``, ``seed``, ``git_hash``,
-            ``converged`` and ``stop_reason`` (why the automatic extensions
-            stopped: "converged", or what the review is for).
+            ``converged``, ``stop_reason`` (why the automatic extensions
+            stopped: "converged", or what the review is for),
+            ``dropped_regions`` and ``dropped_weight_limit`` (the small
+            regions that cannot matter and the sum of their upper limits, see
+            `negligible_groups.drop_negligible()`), ``unweighed_regions`` (the
+            small regions whose local chains wait for more main-chain
+            sampling, see `extensions.weigh_large_regions()`).
 
         labels(array):    The region of each main-chain position after the
             burn-in (thinned), shape (steps, walkers); positions in no region
-            (discarded groups) are labelled by their group anyway, and are not
-            in ``regions``.
+            (dropped or unweighed small groups) are labelled by their group
+            anyway, and are not in ``regions``.
 
         regions(dict):    For each region, its attributes (``weight``,
             ``log_evidence``, the errors, ``chain_fraction``, ``large``,
-            ``draw_batches`` per half of its bridge, and ``discard``, or
+            ``draw_batches`` per half of its bridge, ``useful_draws`` and
+            ``num_components`` of each half, and ``discard``, or
             ``local_chain`` with ``local_chain_steps``,
             ``local_chain_verdict`` and ``pessimistic_weight``, NaN unless
             the chain is unresolved; ``found_by``: how the grouping found

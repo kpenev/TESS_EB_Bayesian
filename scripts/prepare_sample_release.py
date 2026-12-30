@@ -186,6 +186,35 @@ def check_no_unsaved_steps(postprocess_fname):
             )
 
 
+def check_all_weighed(provenance, postprocess_fname):
+    """
+    Refuse results that leave small regions without weights.
+
+    Their local chains wait for more main-chain sampling (see
+    `extensions.weigh_large_regions()`), so the results are not the whole
+    posterior. A missing weight never counts as zero.
+
+    Args:
+        provenance(dict):    The root's attributes of the post-processing
+            file; those from before local chains could wait have no
+            ``unweighed_regions``: all their regions have weights.
+
+        postprocess_fname(str):    The post-processing file.
+
+    Raises:
+        RuntimeError:    If a region has no weight.
+    """
+
+    unweighed = numpy.asarray(provenance.get("unweighed_regions", ())).tolist()
+    if unweighed:
+        raise RuntimeError(
+            f"{postprocess_fname} has no weights for small regions "
+            f"{unweighed}: their local chains wait for more main-chain "
+            "sampling. Sample more, or accept a larger error in the review "
+            "and post-process again."
+        )
+
+
 def get_groups(regions, num_samples):
     """
     Return the groups of the release: the regions with released samples.
@@ -392,12 +421,13 @@ def read_target(samples_fname, postprocess_fname):
 
     Raises:
         RuntimeError:    If the post-processing is not for the chain as it
-            is now, or did not finish cleanly.
+            is now, did not finish cleanly, or left regions without weights.
     """
 
     check_no_unsaved_steps(postprocess_fname)
     backend = HDFBackend(samples_fname, read_only=True)
     results = read_results(postprocess_fname, backend.iteration)
+    check_all_weighed(results["provenance"], postprocess_fname)
     extra_discards = get_extra_discards(results["quantile_parts"])
     for region, attributes in results["regions"].items():
         attributes["extra_discard"] = extra_discards.get(region, 0)

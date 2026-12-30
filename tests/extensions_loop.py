@@ -27,13 +27,14 @@ _config = SimpleNamespace(
     extension_max_draws=50000,
     extension_max_local_steps=20000,
     local_chain_max_steps=5000,
+    bridge_min_useful_draws=10,
 )
 
 
 class _MockTarget:
     """A target whose budget follows a simple model of its variances."""
 
-    def __init__(self, model, declared=()):
+    def __init__(self, model, declared=(), failed=()):
         """
         Set up the model.
 
@@ -44,9 +45,17 @@ class _MockTarget:
 
             declared([str]):    The small regions whose local chains were
                 declared converged by hand.
+
+            failed([str]):    The regions whose bridges failed.
         """
 
         self._model = model
+        self._failed = list(failed)
+        half = SimpleNamespace(draw_variance=1.0)
+        bridge = SimpleNamespace(halves=[(half, 1), (half, 1)])
+        self.masses = {
+            region: SimpleNamespace(estimate=bridge) for region in failed
+        }
         self._declared = declared
         self._batches = {"large": 1, "other": 1, "small": 1}
         self._steps = {
@@ -96,6 +105,16 @@ class _MockTarget:
         """Return a region's batches of draws per half."""
 
         return self._batches[region]
+
+    def get_failed_regions(self):
+        """Return the regions whose bridge failed."""
+
+        return self._failed
+
+    def is_large(self, region):
+        """Return whether the main chain samples a region."""
+
+        return region != "small"
 
     def get_local_steps(self, region):
         """Return a small region's local-chain steps."""
@@ -171,6 +190,26 @@ def main():
             "main-chain part too large",
             _MockTarget(_model(7.0, 1.0, (5.0, 1.0, 0.5))),
             "review: main-chain sampling",
+            lambda actions: not actions,
+        ),
+        _check(
+            "main-chain part too large, a small region's bridge failed",
+            _MockTarget(_model(7.0, 1.0, (5.0, 1.0, 0.5)), failed=("small",)),
+            "review: main-chain sampling (x 0.5 quantile: 0.0084 with "
+            "unlimited draws and local-chain steps); bridge failed: region "
+            "small has",
+            lambda actions: not actions,
+        ),
+        _check(
+            "converged except for a small region's failed bridge",
+            _MockTarget(_model(1.0, 1.0, (1.0, 1.0, 0.5)), failed=("small",)),
+            "review: bridge failed: region small has",
+            lambda actions: not actions,
+        ),
+        _check(
+            "main-chain part too large, a large region's bridge failed",
+            _MockTarget(_model(7.0, 1.0, (5.0, 1.0, 0.5)), failed=("large",)),
+            "review: bridge failed: region large has",
             lambda actions: not actions,
         ),
         _check(

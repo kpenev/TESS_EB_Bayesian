@@ -22,7 +22,7 @@ import h5py
 
 from hacked_emcee_hdf5_backend import HDFBackend
 from mcmc_sampling import get_moves
-from mode_hops import get_mode_hops
+from mode_hops import get_mode_hops, read_mode_hops
 
 _num_walkers = 8
 _num_parameters = 21
@@ -182,7 +182,7 @@ def _check_moves(directory, proposals_from):
         fname, "r+"
     ) as target:
         source.copy("family_proposals", target)
-    moves = get_moves(_config(), fname)
+    moves = get_moves(read_mode_hops(fname), fname)
     outcome = [
         (type(move).__name__, round(weight, 3)) for move, weight in moves
     ]

@@ -11,7 +11,9 @@ local chain, bridge draws). Both are drawn from the post-processing file alone
 
 from textwrap import fill
 
-from matplotlib import pyplot
+from matplotlib import colormaps, pyplot
+from matplotlib.patches import Rectangle
+from matplotlib.patheffects import Normal, Stroke
 import numpy
 
 # How the quantities of the error budget are labelled.
@@ -66,15 +68,8 @@ def get_corner_expressions():
 
 # The colors of the quantile levels, as in the old convergence figure.
 level_colors = {0.1: "tab:orange", 0.5: "tab:brown", 0.9: "tab:cyan"}
-# The colors of the groups: none of the level colors, nor red (limits).
-group_colors = [
-    "tab:blue",
-    "tab:green",
-    "tab:purple",
-    "tab:pink",
-    "tab:olive",
-    "tab:gray",
-]
+# The colors of the groups: tab10, then its lighter versions from tab20.
+group_colors = colormaps["tab20"].colors[::2] + colormaps["tab20"].colors[1::2]
 
 
 def _get_layout(quantities, levels):
@@ -98,8 +93,8 @@ def _label_quantities(axis, quantities):
     axis.set_ylim(0, len(quantities))
 
 
-def _plot_group(axis, region, attributes, layout):
-    """Draw one large group's burn-in of each quantile."""
+def _plot_group(axis, region, attributes, layout, color):
+    """Draw one large group's burn-in of each quantile (color in the title)."""
 
     height, positions = layout
     rows = attributes["convergence"]
@@ -126,6 +121,16 @@ def _plot_group(axis, region, attributes, layout):
         f"{attributes['weight']:.3g}\ndiscard {discard:.0f} (grey), "
         f"{steps:.0f} steps (black)",
         fontsize="small",
+    )
+    axis.add_patch(
+        Rectangle(
+            (-0.1, 1.03),
+            0.08,
+            0.08,
+            transform=axis.transAxes,
+            color=color,
+            clip_on=False,
+        )
     )
 
 
@@ -176,12 +181,14 @@ def _plot_pieces(axis, extent, pieces, colors):
                         zorder=30,
                     )
         start += width
-        # A line in the group's color where its piece ends.
+        # A line in the group's color where its piece ends, with white edges
+        # as the bar may have the same color.
         axis.plot(
             [start] * 2,
             [bottom, bottom + height],
             color=colors[region],
             linewidth=3,
+            path_effects=[Stroke(linewidth=5, foreground="white"), Normal()],
             zorder=35,
         )
 
@@ -290,11 +297,10 @@ def draw_results(results, max_error=0.01, max_axis_errors=5):
         squeeze=False,
     )
     for axis, region in zip(axes[:-1, 0], large):
-        _plot_group(axis, region, results["regions"][region], layout)
+        _plot_group(
+            axis, region, results["regions"][region], layout, colors[region]
+        )
         _label_quantities(axis, quantities)
-        for spine in axis.spines.values():
-            spine.set_edgecolor(colors[region])
-            spine.set_linewidth(3)
     _plot_errors(
         axes[-1, 0], results, colors, layout, (max_error, max_axis_errors)
     )

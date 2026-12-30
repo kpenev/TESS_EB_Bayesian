@@ -251,98 +251,118 @@ def get_batch_mean(values, walkers):
     )
 
 
-def get_score_differences(log_ratios, best, walkers):
-    """
-    Return each candidate's held-out score minus the best one's, with errors.
+def _get_needed_positions(num_parameters, config):
+    """Return the distinct positions needed for each mixture component."""
 
-    The score of a candidate density g is the variance of log q - log g over
-    the held-out samples. Differences are paired (the same samples for every
-    candidate), and their standard errors come from `get_batch_mean()`
-    (walkers as independent units: each walker's samples are
-    autocorrelated, different walkers nearly independent).
-
-    Args:
-        log_ratios(array):    log q - log g of each candidate (rows) at each
-            held-out sample (columns).
-
-        best(int):    The candidate with the lowest score.
-
-        walkers(array):    The walker of each held-out sample. The samples
-            can be in any order, and walkers can contribute different
-            numbers of them because a walker can (rarely) leave/enter a region.
-
-    Returns:
-        (array, array):
-            Each candidate's score minus the best one's, and its standard
-            error (both 0 for the best).
-    """
-
-    contributions = (log_ratios - log_ratios.mean(axis=1, keepdims=True)) ** 2
-    differences = get_batch_mean(contributions - contributions[best], walkers)
-    return differences.mean, numpy.sqrt(differences.variance)
+    return config.bridge_samples_per_parameter * (
+        num_parameters + num_parameters * (num_parameters + 1) // 2
+    )
 
 
-def get_max_components(num_parameters, effective_size, config):
+def get_max_components(points, config):
     """
     Return the most mixture components the samples can determine.
 
-    Args:
-        num_parameters(int):    The dimension of the samples.
+    What counts is the number of distinct positions (a walker repeats its
+    position when a proposal is rejected), not the effective sample size: that
+    says how well the walkers determine the mean, so walkers that stay in two
+    separate parts of a region count as one sample each, however well they
+    sample the part they are in. It left such regions with a single Gaussian,
+    whose draws all missed both parts.
 
-        effective_size(float):    Their effective sample size.
+    Args:
+        points(array):    The samples, one per row.
 
         config:    The command line configuration
             (``bridge_max_components`` and ``bridge_samples_per_parameter``).
 
     Returns:
-        int:    ``config.bridge_max_components``, but at most
-            ``effective_size`` / (``config.bridge_samples_per_parameter`` x
+        int:    ``config.bridge_max_components``, but at most the number of
+            distinct positions / (``config.bridge_samples_per_parameter`` x
             the parameters of one component), and at least 1 (with a
             warning if even one Gaussian is not determined).
     """
 
-    needed = config.bridge_samples_per_parameter * (
-        num_parameters + num_parameters * (num_parameters + 1) // 2
-    )
-    if effective_size < needed:
+    num_distinct = len(numpy.unique(points, axis=0))
+    needed = _get_needed_positions(points.shape[1], config)
+    if num_distinct < needed:
         _logger.warning(
-            "An effective sample size of %.0f is below the %.0f needed for "
-            "one Gaussian (%g per parameter): fitting one anyway.",
-            effective_size,
+            "%d distinct positions are fewer than the %.0f needed for one "
+            "Gaussian (%g per parameter): fitting one anyway.",
+            num_distinct,
             needed,
             config.bridge_samples_per_parameter,
         )
         return 1
-    return min(config.bridge_max_components, int(effective_size // needed))
+    return min(config.bridge_max_components, int(num_distinct // needed))
 
 
-def fit_reference_density(fit_points, held_out, effective_size, rng, config):
+def thin_positions(fit, max_components, config):
+    """
+    Return the positions a mixture is fitted to: every k-th step's.
+
+    A long chain has far more positions than a mixture needs, and successive
+    ones are nearly the same, so fitting to all of them takes long and gains
+    little. The steps kept are the same for all walkers, with the largest k
+    that leaves enough distinct positions for ``max_components`` components
+    (TEC-164). A region that just reaches that number is not thinned.
+
+    Args:
+        fit(dict):    The samples: "positions", one per row, and the chain's
+            step of each ("steps").
+
+        max_components(int):    The most components to be fitted (see
+            `get_max_components()`).
+
+        config:    The command line configuration
+            (``bridge_samples_per_parameter``).
+
+    Returns:
+        array:    The positions kept, one per row.
+    """
+
+    positions = fit["positions"]
+    needed = max_components * _get_needed_positions(positions.shape[1], config)
+    steps = fit["steps"] - fit["steps"].min()
+    for thin in range(int(len(positions) // needed), 1, -1):
+        kept = positions[steps % thin == 0]
+        if len(kept) < needed:
+            continue
+        num_distinct = len(numpy.unique(kept, axis=0))
+        if num_distinct >= needed:
+            _logger.info(
+                "Fitting to every %d-th step: %d of %d positions, %d "
+                "distinct.",
+                thin,
+                len(kept),
+                len(positions),
+                num_distinct,
+            )
+            return kept
+    return positions
+
+
+def fit_reference_density(fit, held_out, rng, config):
     """
     Return a region's reference density, its components chosen on held-out
     samples.
 
     Mixtures of 1 to K_max components (full covariances, the best of
     ``config.bridge_mixture_inits`` initializations each) are fitted to
-    ``fit_points``. Each is scored on the held-out samples by the variance of
-    log q - log g, with q the posterior the chain stored (unnormalized):
-    zero exactly when g is proportional to the posterior, it sets how much
-    the bridge's weights spread, and it needs no new likelihood
-    evaluations. The smallest number of components whose score is within
-    ``config.bridge_noise_factor`` standard errors of the best one's is used
-    (see `get_score_differences()`). K_max is
-    ``config.bridge_max_components``, but at most ``effective_size`` /
-    (``config.bridge_samples_per_parameter`` x the parameters of one
-    component), so every component's mean and covariance are determined.
+    ``fit``, with K_max set by the distinct positions among all its samples
+    (see `get_max_components()`), and the fits done on thinned ones (see
+    `thin_positions()`). The one with the highest median log-density at
+    the held-out samples is used. The bridge only needs the density to overlap
+    the region well, not to match all of its structure, and the median asks
+    how well it covers a typical sample, whatever a few stuck walkers do
+    (TEC-164). It only ranks the candidates: whether the best one overlaps
+    enough shows in the draws.
 
     Args:
-        fit_points(array):    The samples to fit, one per row.
+        fit(dict):    The samples to fit: "positions", one per row, and the
+            chain's step of each ("steps").
 
-        held_out(dict):    The held-out samples: their positions
-            ("positions", one per row), the log-probabilities the chain
-            stored there ("log_prob") and the walker of each ("walkers").
-
-        effective_size(float):    The effective sample size of
-            ``fit_points``.
+        held_out(array):    The held-out samples, one per row.
 
         rng(numpy.random.Generator):    Seeds the fits.
 
@@ -350,58 +370,29 @@ def fit_reference_density(fit_points, held_out, effective_size, rng, config):
             options).
 
     Returns:
-        (ReferenceDensity, [dict]):
-            The chosen density, and for each candidate: its number of
-            components, score, score minus the best score and that
-            difference's standard error.
+        ReferenceDensity:    The chosen density.
     """
 
+    max_components = get_max_components(fit["positions"], config)
+    fit_points = thin_positions(fit, max_components, config)
     candidates = [
         fit_mixture(
             fit_points, num_components, int(rng.integers(2**32)), config
         )
-        for num_components in range(
-            1,
-            get_max_components(fit_points.shape[1], effective_size, config) + 1,
-        )
+        for num_components in range(1, max_components + 1)
     ]
-    log_ratios = numpy.stack(
-        [
-            held_out["log_prob"] - candidate.log_density(held_out["positions"])
-            for candidate in candidates
-        ]
-    )
-    scores = log_ratios.var(axis=1)
-    best = int(numpy.argmin(scores))
-    differences, std_errors = get_score_differences(
-        log_ratios, best, held_out["walkers"]
-    )
-    chosen = next(
-        index
-        for index in range(len(candidates))
-        if differences[index] <= config.bridge_noise_factor * std_errors[index]
-    )
-    records = [
-        {
-            "components": candidate.num_components,
-            "score": score,
-            "difference": difference,
-            "std_error": std_error,
-        }
-        for candidate, score, difference, std_error in zip(
-            candidates, scores, differences, std_errors
-        )
+    scores = [
+        numpy.median(candidate.log_density(held_out))
+        for candidate in candidates
     ]
-    for record in records:
-        _logger.info(
-            "%d components: held-out score %.4g (best + %.3g +- %.2g)%s.",
-            record["components"],
-            record["score"],
-            record["difference"],
-            record["std_error"],
-            ": chosen" if record["components"] == chosen + 1 else "",
-        )
-    return candidates[chosen], records
+    chosen = candidates[numpy.argmax(scores)]
+    _logger.info(
+        "Median held-out log-density with 1 to %d components: %s. Using %d.",
+        len(candidates),
+        ", ".join(f"{score:.2f}" for score in scores),
+        chosen.num_components,
+    )
+    return chosen
 
 
 BridgeEstimate = namedtuple(
@@ -472,23 +463,84 @@ def solve_bridge_equation(sample_log_ratios, draw_log_ratios, sample_weight):
     )
 
 
+def _solve_with_size(samples, walkers, draws, sample_size):
+    """
+    Solve the bridge equation for a given effective size of the samples.
+
+    Args:
+        samples, walkers, draws:    See `estimate_log_evidence()`.
+
+        sample_size(float):    The effective size setting the bridge's
+            weights.
+
+    Returns:
+        ((float, array, array), BatchMean):
+            The solution (see `solve_bridge_equation()`) and the mean of the
+            samples' bridge terms.
+    """
+
+    solution = solve_bridge_equation(
+        samples, draws, sample_size / (sample_size + draws.size)
+    )
+    return solution, get_batch_mean(solution[1], walkers)
+
+
+def _find_effective_size(samples, walkers, draws, tolerance):
+    """
+    Return the effective size of the samples' bridge terms that gives itself.
+
+    The size sets the bridge's weights, so it changes the bridge terms, whose
+    effective size it should be. It is found by a bracketing search. Using
+    each resulting size as the next one instead can jump back and forth
+    forever: if some walkers stay where q / g is unusual, a larger size makes
+    them dominate the terms, whose effective size is then small.
+
+    There always is a solution: the resulting size is positive and at most
+    the number of samples.
+
+    Args:
+        samples, walkers, draws, tolerance:    See `estimate_log_evidence()`.
+
+    Returns:
+        float:    The effective size.
+    """
+
+    def excess(log_size):
+        """Return the log of the resulting size over the given one."""
+
+        return (
+            numpy.log(
+                _solve_with_size(samples, walkers, draws, numpy.exp(log_size))[
+                    1
+                ].effective_size
+            )
+            - log_size
+        )
+
+    log_max_size = numpy.log(samples.size)
+    if excess(log_max_size) >= 0:
+        return float(samples.size)
+    log_min_size = 0.0
+    while excess(log_min_size) < 0:
+        log_min_size -= 1.0
+    return float(
+        numpy.exp(brentq(excess, log_min_size, log_max_size, xtol=tolerance))
+    )
+
+
 def estimate_log_evidence(
     sample_log_ratios,
     walkers,
     draw_log_ratios,
     tolerance=1e-3,
-    max_iterations=50,
 ):
     """
     Return a region's log evidence log Z by optimal bridge sampling.
 
     The samples' effective size n1 sets the bridge's weights s1 = n1 / (n1 +
-    n2), s2 = n2 / (n1 + n2) for n2 draws. It starts as the effective size
-    of log q - log g at the samples (free of Z), and is replaced by the
-    effective size of the samples' bridge terms f2 at the solution until it
-    changes by less than ``tolerance`` (relative): that is the size the
-    optimal bridge calls for with autocorrelated samples, and each
-    iteration only re-solves the equation (`solve_bridge_equation()`).
+    n2), s2 = n2 / (n1 + n2) for n2 draws. The optimal bridge calls for the
+    effective size of the samples' bridge terms f2 at the solution, which
+    itself depends on n1 (see `_find_effective_size()`).
 
     The relative error of Z (Fruhwirth-Schnatter 2004, with walker batch
     means in place of an autocorrelation time) is RE^2 = Var(f1) / (n2
@@ -506,11 +558,7 @@ def estimate_log_evidence(
         draw_log_ratios(array):    log q - log g at independent draws from g,
             -inf for draws the region rule assigns to another region.
 
-        tolerance(float):    The relative change of n1 at which its
-            iterations stop.
-
-        max_iterations(int):    Raise an error if n1 has not settled after
-            this many iterations.
+        tolerance(float):    The relative precision of n1.
 
     Returns:
         BridgeEstimate:
@@ -535,30 +583,16 @@ def estimate_log_evidence(
     shift = numpy.median(sample_log_ratios)
     samples = sample_log_ratios - shift
     draws = draw_log_ratios - shift
-    sample_size = float(get_batch_mean(samples, walkers).effective_size)
-    for _ in range(max_iterations):
-        sample_weight = sample_size / (sample_size + draws.size)
-        log_u, sample_terms, draw_terms = solve_bridge_equation(
-            samples, draws, sample_weight
-        )
-        sample_mean = get_batch_mean(sample_terms, walkers)
-        if (
-            abs(sample_mean.effective_size - sample_size)
-            <= tolerance * sample_size
-        ):
-            break
-        sample_size = float(sample_mean.effective_size)
-    else:
-        raise RuntimeError(
-            f"The samples' effective size did not settle in {max_iterations} "
-            f"iterations (last {sample_size:.1f})."
-        )
+    sample_size = _find_effective_size(samples, walkers, draws, tolerance)
+    (log_u, _, draw_terms), sample_mean = _solve_with_size(
+        samples, walkers, draws, sample_size
+    )
     variances = (
         draw_terms.var(ddof=1) / (draws.size * draw_terms.mean() ** 2),
         sample_mean.variance / sample_mean.mean**2,
     )
     return BridgeEstimate(
-        log_u + shift - numpy.log(1.0 - sample_weight),
+        log_u + shift + numpy.log1p(sample_size / draws.size),
         numpy.sqrt(sum(variances)),
         *variances,
         sample_size,
@@ -576,12 +610,14 @@ def get_fingerprint(fit, bridge, config):
     """
     Return what a stored reference density and its draws depend on.
 
-    The samples it was fitted to and chosen on, and the options of the fit.
-    A stored density with another fingerprint is not used: the chain or the
-    grouping changed since, or the options did.
+    The samples it was fitted to and chosen on, the options of the fit, and
+    how the number of components is limited and chosen (change the text if
+    `get_max_components()` or `fit_reference_density()` change that). A
+    stored density with another fingerprint is not used: the chain or the
+    grouping changed since, or the fit did.
     """
 
-    digest = sha1()
+    digest = sha1(b"distinct positions, thinned, held-out median log-density")
     for points in (fit["positions"], bridge["positions"]):
         digest.update(numpy.ascontiguousarray(points).tobytes())
     digest.update(
@@ -593,12 +629,76 @@ def get_fingerprint(fit, bridge, config):
                     "bridge_mixture_inits",
                     "bridge_mixture_max_iterations",
                     "bridge_samples_per_parameter",
-                    "bridge_noise_factor",
                 )
             ]
         ).encode()
     )
     return digest.hexdigest()
+
+
+def get_useful_draws(estimate):
+    """
+    Return how many useful draws one half's bridge estimate rests on.
+
+    That is 1 / D for D the variance of log Z from the draws: with n draws and
+    bridge terms f1 (see `solve_bridge_equation()`), n mean(f1)^2 / Var(f1). A
+    reference density that hardly overlaps its region gives log Z far too low
+    with a small error, and is recognized by its few useful draws (TEC-164).
+
+    Args:
+        estimate(BridgeEstimate):    See `estimate_log_evidence()`.
+
+    Returns:
+        float:    The number of useful draws.
+    """
+
+    if estimate.draw_variance == 0:
+        return numpy.inf
+    return float(1.0 / estimate.draw_variance)
+
+
+def has_failed(estimate, config):
+    """
+    Return whether a region's bridge failed: a half with few useful draws.
+
+    Args:
+        estimate(CrossFitEstimate or None):    The region's estimate, None
+            for a target with a single region (weight 1, nothing to fail).
+
+        config:    The command line configuration
+            (``bridge_min_useful_draws``).
+
+    Returns:
+        bool:    Whether either half has fewer useful draws than needed.
+    """
+
+    return estimate is not None and any(
+        get_useful_draws(half) < config.bridge_min_useful_draws
+        for half, _ in estimate.halves
+    )
+
+
+def _get_draw_log_ratios(density, evaluate_draws, store, config):
+    """
+    Return log q - log g at one half's draws, making the missing batches.
+
+    Args:
+        density(ReferenceDensity):    The half's density, saved in ``store``.
+
+        evaluate_draws, store, config:    See `bridge_half()`.
+
+    Returns:
+        array:    The log ratio at each draw of all batches.
+    """
+
+    batches = store.load_batches()
+    while len(batches) < store.num_batches:
+        draws = density.draw(
+            config.bridge_draws, store.get_rng("draws", len(batches))
+        )
+        batches.append(evaluate_draws(draws) - density.log_density(draws))
+        store.save_batch(batches[-1])
+    return numpy.concatenate(batches)
 
 
 def bridge_half(fit, bridge, evaluate_draws, store, config):
@@ -607,9 +707,11 @@ def bridge_half(fit, bridge, evaluate_draws, store, config):
 
     The reference density is fitted to ``fit`` (its number of components
     chosen on ``bridge``, see `fit_reference_density()`), and the bridge
-    uses ``bridge``'s samples with draws from that density. K_max follows
-    from ``fit``'s effective size: the smallest over parameters of the
-    batch-means effective size (`get_batch_mean()`).
+    uses ``bridge``'s samples with draws from that density. If that gives
+    fewer than ``config.bridge_min_useful_draws`` useful draws (see
+    `get_useful_draws()`), it is repeated with one component more, up to the
+    limit of `get_max_components()`. An estimate that still has too few is
+    returned as it is: `has_failed()` recognizes it.
 
     The density and the draws are kept by ``store``, so a rerun reuses them
     and more batches of draws can be added later. A density fitted to other
@@ -619,7 +721,8 @@ def bridge_half(fit, bridge, evaluate_draws, store, config):
     Args:
         fit(dict):    The samples the density is fitted to: their positions
             ("positions", one per row), the log-probabilities the chain
-            stored there ("log_prob") and their walkers ("walkers").
+            stored there ("log_prob"), their walkers ("walkers") and the
+            chain's step of each ("steps").
 
         bridge(dict):    The other walkers' samples, as ``fit``.
 
@@ -647,32 +750,50 @@ def bridge_half(fit, bridge, evaluate_draws, store, config):
     fingerprint = get_fingerprint(fit, bridge, config)
     density = store.load_density(fingerprint)
     if density is None:
-        effective_size = get_batch_mean(
-            fit["positions"].T, fit["walkers"]
-        ).effective_size.min()
         density = fit_reference_density(
-            fit["positions"],
-            bridge,
-            effective_size,
+            fit,
+            bridge["positions"],
             store.get_rng("fit", 0),
             config,
-        )[0]
-        store.save_density(density, fingerprint)
-    batches = store.load_batches()
-    while len(batches) < store.num_batches:
-        draws = density.draw(
-            config.bridge_draws, store.get_rng("draws", len(batches))
         )
-        batches.append(evaluate_draws(draws) - density.log_density(draws))
-        store.save_batch(batches[-1])
-    return (
-        estimate_log_evidence(
-            bridge["log_prob"] - density.log_density(bridge["positions"]),
-            bridge["walkers"],
-            numpy.concatenate(batches),
-        ),
-        density.num_components,
-    )
+        store.save_density(density, fingerprint)
+    max_components = get_max_components(fit["positions"], config)
+    while True:
+        num_components = density.num_components
+        draw_log_ratios = _get_draw_log_ratios(
+            density, evaluate_draws, store, config
+        )
+        useful_draws = 0.0
+        # Without any draw in the region there is no estimate: an error, once
+        # no more components can be tried.
+        if (
+            numpy.isfinite(draw_log_ratios).any()
+            or num_components >= max_components
+        ):
+            estimate = estimate_log_evidence(
+                bridge["log_prob"] - density.log_density(bridge["positions"]),
+                bridge["walkers"],
+                draw_log_ratios,
+            )
+            useful_draws = get_useful_draws(estimate)
+        if (
+            useful_draws >= config.bridge_min_useful_draws
+            or num_components >= max_components
+        ):
+            return estimate, num_components
+        _logger.info(
+            "Only %.1f useful draws with %d components: trying %d.",
+            useful_draws,
+            num_components,
+            num_components + 1,
+        )
+        density = fit_mixture(
+            thin_positions(fit, max_components, config),
+            num_components + 1,
+            int(store.get_rng("fit", num_components + 1).integers(2**32)),
+            config,
+        )
+        store.save_density(density, fingerprint)
 
 
 def cross_fit_log_evidence(region, evaluate_draws, store, config):
@@ -692,8 +813,8 @@ def cross_fit_log_evidence(region, evaluate_draws, store, config):
     + sqrt(S_B)) / 2)^2, with D and S each half's draw and sample variance.
 
     Args:
-        region(dict):    The region's samples: "positions", "log_prob" and
-            "walkers", as in `bridge_half()`.
+        region(dict):    The region's samples: "positions", "log_prob",
+            "walkers" and "steps", as in `bridge_half()`.
 
         evaluate_draws:    See `bridge_half()`.
 
@@ -730,7 +851,7 @@ def cross_fit_log_evidence(region, evaluate_draws, store, config):
     first, second = (
         {
             key: region[key][selection]
-            for key in ("positions", "log_prob", "walkers")
+            for key in ("positions", "log_prob", "walkers", "steps")
         }
         for selection in (in_first, ~in_first)
     )

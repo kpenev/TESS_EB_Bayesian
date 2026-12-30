@@ -1,20 +1,20 @@
 #!/usr/bin/env python3
 
 """
-Post-process the MCMC chain of one target (TEC-142).
+Post-process the MCMC chain of one target (TEC-142, TEC-164).
 
 The fraction of the positions in each group of walkers that never exchange
 is set by where the walkers started, not by the posterior. So the groups are
-found (steps 1a and 1b, walker_groups.py), small ones whose walkers barely
-move are discarded, the other small ones are sampled by local chains (step 3,
-local_chain.py), the weight of each remaining group is found by bridge
-sampling (step 4, region_masses.py), and the convergence of each large group
-is tested (group_convergence.py). Correcting the posterior for the weights is
-not implemented yet.
+found (steps 1a and 1b, walker_groups.py), the small ones that cannot matter
+are dropped (negligible_groups.py), the other small ones are sampled by local
+chains (step 3, local_chain.py), the weight of each remaining group is found by
+bridge sampling (step 4, region_masses.py), and the convergence of each large
+group is tested (group_convergence.py).
 """
 
 from glob import glob
-from os import path, remove
+from hashlib import sha1
+from os import makedirs, path, remove
 import logging
 
 from configargparse import ArgumentParser, DefaultsFormatter
@@ -22,15 +22,27 @@ import git.repo
 import h5py
 import numpy
 
+from bridge_sampling import get_useful_draws
 from corner_plot import plot_main_chain
-from extensions import finish_target, get_pessimistic_weight
+from extensions import (
+    Target,
+    finish_target,
+    get_pessimistic_weight,
+    weigh_large_regions,
+)
 from group_convergence import test_groups
+from local_groups import (
+    divide_regions,
+    load_divisions,
+    remove_moved_chains,
+)
 from local_chain import (
     get_group_input,
     get_local_chain_state,
     resolve_small_groups,
 )
 from main_chain import MainChain
+from negligible_groups import drop_negligible
 from parameter_summary import get_parameter_summary
 from paths import postprocess as postprocess_fname, samples as samples_fname
 from postprocess_results import (
@@ -39,11 +51,11 @@ from postprocess_results import (
     write_results,
 )
 from regions import build_region_rule, check_dropped_mass
+from slow_directions import get_window
 from walker_groups import (
     find_groups,
     get_found_by,
     get_found_details,
-    is_large,
 )
 
 _logger = logging.getLogger(__name__)
@@ -91,46 +103,13 @@ def parse_command_line(args=None):
         "only makes splits more likely (the safe direction).",
     )
     parser.add_argument(
-        "--group-max-crossing-ratio",
+        "--group-max-dip",
         type=float,
-        default=0.2,
-        help="A split is tried only if, somewhere between the means of its two "
-        "halves, walkers cross a plane less often than this fraction of how "
-        "often they cross the center of the larger half, both per position in "
-        "the smaller of the halves the plane leaves (split_boundary.py). It is "
-        "kept only if walkers also do not mix between the halves "
-        "(walker_mixing.py).",
-    )
-    parser.add_argument(
-        "--group-min-split-walkers",
-        type=int,
-        default=44,
-        help="Groups with fewer walkers ever in them are not bisected: "
-        "neither half could have ndim + 1 = 22 walkers, and smaller groups "
-        "are found by step 1b. Counted as walkers ever, not present, and "
-        "deliberately below twice --group-min-large-walkers: a gap missed "
-        "here gives a wrong weight silently, while splitting into two small "
-        "halves only costs local chains.",
-    )
-    parser.add_argument(
-        "--group-kmeans-restarts",
-        type=int,
-        default=50,
-        help="Each bisection tries this many 2-means runs and keeps the split "
-        "with the fewest crossings per position of its smaller half, of those "
-        "with a gap (--group-max-crossing-ratio) between whose halves walkers "
-        "do not mix. About 0.35 s per run per 400 000 positions.",
-    )
-    parser.add_argument(
-        "--group-kmeans-max-iterations",
-        type=int,
-        default=10000,
-        help="A 2-means run that does not converge strictly (no label "
-        "changes) within this many iterations is dropped; post-processing "
-        "fails only if every run of a group does. On a group close to "
-        "isotropic after standardization no direction is clearly best, and "
-        "runs can take over a thousand iterations (a toy with isotropic "
-        "Gaussian modes took 256 to 1348).",
+        default=0.05,
+        help="A split is tried only if somewhere between its halves the "
+        "density of the walkers' moves is below this fraction of that typical "
+        "of the sparser half (split_boundary.py). It is kept only if walkers "
+        "also do not mix between the halves (walker_mixing.py).",
     )
     parser.add_argument(
         "--group-min-large-walkers",
@@ -153,25 +132,14 @@ def parse_command_line(args=None):
         "converged either).",
     )
     parser.add_argument(
-        "--stuck-max-log-mass",
-        type=float,
-        default=numpy.log(1e-3),
-        help="Walkers that stay in the smaller half of a split walkers do "
-        "not mix across, for the whole window, are stuck (discarded, and the "
-        "group split again without them) if a bound on the log of their "
-        "pocket's mass relative to the rest of the group is at most this: "
-        "their best log-probability minus that of the group's other walkers, "
-        "plus half the log ratio of the determinants of the covariances of "
-        "the group's and the other walkers' positions.",
-    )
-    parser.add_argument(
         "--walker-link-factor",
         type=float,
         default=1.5,
         help="Within a coarse group, two walkers are linked if their closest "
-        "approach (whitened by the group's covariance) is at most this times "
-        "the larger of their spreads (median distance of a walker's "
-        "positions from their mean).",
+        "approach is at most this times the larger of their spreads (median "
+        "distance of a walker's positions from their mean), whitened by the "
+        "walkers' own covariances or, if they have too few positions, by the "
+        "closest large group's.",
     )
     parser.add_argument(
         "--walker-min-stay-fraction",
@@ -180,14 +148,6 @@ def parse_command_line(args=None):
         help="An isolated set of walkers becomes a group only if they spend "
         "at least this fraction of the window there; otherwise it is logged "
         "as an excursion.",
-    )
-    parser.add_argument(
-        "--discard-move-fraction",
-        type=float,
-        default=0.1,
-        help="Groups with fewer than --group-min-large-walkers walkers, all "
-        "moving less often than this times the median move rate of all "
-        "walkers, are discarded as walkers stuck in small holes.",
     )
     parser.add_argument(
         "--max-dropped-mass",
@@ -202,7 +162,7 @@ def parse_command_line(args=None):
         "--local-chains",
         action="store_true",
         help="Run (or resume) the local chains of the small groups that are "
-        "not discarded (step 3; needs the target's likelihood, so run from "
+        "not dropped (step 3; needs the target's likelihood, so run from "
         "the scripts directory).",
     )
     parser.add_argument(
@@ -226,6 +186,23 @@ def parse_command_line(args=None):
         "an unconverged one is resumed by the next run.",
     )
     parser.add_argument(
+        "--local-chain-min-main-steps",
+        type=int,
+        default=1000000,
+        help="Local chains always run if the main chain has at least this "
+        "many steps (with the burn-in).",
+    )
+    parser.add_argument(
+        "--local-chain-max-error-factor",
+        type=float,
+        default=2.0,
+        help="With a shorter main chain, local chains run only if the errors "
+        "that only more main-chain sampling can reduce are below this times "
+        "--convergence-max-error at every quantile, from the large groups "
+        "alone. Otherwise the target needs main-chain sampling first, which "
+        "would change the groups. Above 1.",
+    )
+    parser.add_argument(
         "--leak-percentile",
         type=float,
         default=99.9,
@@ -243,6 +220,14 @@ def parse_command_line(args=None):
         "of at most this many components (step 4).",
     )
     parser.add_argument(
+        "--bridge-samples-per-parameter",
+        type=float,
+        default=10.0,
+        help="Mixtures need at least this many distinct positions per "
+        "parameter of each component (252 parameters each in 21-D), which "
+        "caps the number of components.",
+    )
+    parser.add_argument(
         "--bridge-mixture-inits",
         type=int,
         default=5,
@@ -256,26 +241,20 @@ def parse_command_line(args=None):
         "iterations.",
     )
     parser.add_argument(
-        "--bridge-samples-per-parameter",
-        type=float,
-        default=10.0,
-        help="Mixtures need at least this many effective samples per "
-        "parameter of each component (252 parameters each in 21-D), which "
-        "caps the number of components.",
-    )
-    parser.add_argument(
-        "--bridge-noise-factor",
-        type=float,
-        default=2.0,
-        help="The mixture used has the fewest components whose held-out score "
-        "is within this many standard errors of the best one's.",
-    )
-    parser.add_argument(
         "--bridge-draws",
         type=int,
         default=5000,
         help="Draws from each cross-fitted reference density (two per "
         "region), each costing one likelihood evaluation.",
+    )
+    parser.add_argument(
+        "--bridge-min-useful-draws",
+        type=float,
+        default=10.0,
+        help="A half of a region's bridge resting on fewer useful draws than "
+        "this (one over the square of the relative error from the draws) is "
+        "repeated with more mixture components. If that does not help, the "
+        "region's weight has failed and the target goes to review.",
     )
     parser.add_argument(
         "--convergence-quantiles",
@@ -349,8 +328,8 @@ def parse_command_line(args=None):
         "--num-parallel",
         type=int,
         default=16,
-        help="The number of processes evaluating the likelihood for local "
-        "chains.",
+        help="The number of processes looking for gaps between groups and "
+        "evaluating the likelihood for local chains.",
     )
     parser.add_argument(
         "--worker-max-tasks",
@@ -371,8 +350,8 @@ def parse_command_line(args=None):
         "--seed",
         type=int,
         default=0,
-        help="Seed of the random number generator used by 2-means and by "
-        "the choice of points to plot.",
+        help="Seed of the random number generator used by the search for gaps "
+        "and by the choice of points to plot.",
     )
     parser.add_argument(
         "--corner-plot-fname",
@@ -403,121 +382,58 @@ def parse_command_line(args=None):
         parser.error(
             "--extension-local-margin must be at least --extension-main-margin."
         )
+    if config.local_chain_max_error_factor <= 1:
+        parser.error("--local-chain-max-error-factor must be above 1.")
     return config
 
 
-def get_move_rates(backend, burn_in, chunk_size=1000):
+def start_results_file(rule, config):
     """
-    Return the fraction of steps after the burn-in in which each walker moved.
+    Start the post-processing file afresh unless it is for the same regions.
 
-    Every step is used (not thinned), read ``chunk_size`` steps at a time.
+    Everything in the file depends on the main chain's groups: the bridge
+    draws (tied to the samples) and the confined local chains (tied to the
+    region boundaries). So the file records a fingerprint of the region of
+    each main-chain position. A file with another one, because the chain grew
+    (TEC-147 comment of 2026-12-05) or is grouped differently, or with none
+    (from before it was recorded) is deleted together with its local chains'
+    unsaved-steps files. One with the same fingerprint is continued: its local
+    chains resume and its draws are reused.
 
     Args:
-        backend(HDFBackend):    The samples file's chain.
-
-        burn_in(int):    The steps to skip.
-
-    Returns:
-        array:    The move rate of each walker.
-    """
-
-    num_steps = backend.iteration
-    moves = 0
-    with backend.open() as samples_file:
-        chain = samples_file[backend.name]["chain"]
-        previous = chain[burn_in]
-        for first in range(burn_in + 1, num_steps, chunk_size):
-            positions = chain[first : min(first + chunk_size, num_steps)]
-            moves = moves + numpy.sum(
-                numpy.any(
-                    numpy.concatenate([previous[None], positions[:-1]])
-                    != positions,
-                    axis=-1,
-                ),
-                axis=0,
-            )
-            previous = positions[-1]
-    return moves / (num_steps - burn_in - 1)
-
-
-def find_discarded_groups(labels, move_rates, config):
-    """
-    Return the small groups whose walkers barely move.
-
-    A walker's move rate is roughly the size of the acceptable region around
-    it (along the directions it proposes in) over its distance to the
-    walkers it pairs with. A walker stuck in its own small hole accepts
-    almost nothing, while a lone walker in a broad region moves about as
-    often as the slow walkers of a large group. Small groups (see
-    `walker_groups.is_large()`) whose walkers all move less often than
-    ``config.discard_move_fraction`` times the median move rate of all
-    walkers are discarded.
-
-    Args:
-        labels(array):    The group of each position, shape (steps,
-            walkers).
-
-        move_rates(array):    The move rate of each walker (see
-            `get_move_rates()`).
-
-        config:    The command line configuration.
-
-    Returns:
-        set:    The discarded groups.
-    """
-
-    threshold = config.discard_move_fraction * numpy.median(move_rates)
-    discarded = set()
-    for group in range(labels.max() + 1):
-        in_group = labels == group
-        if (
-            not is_large(in_group, config.group_min_large_walkers)
-            and (move_rates[in_group.any(axis=0)] < threshold).all()
-        ):
-            discarded.add(group)
-    return discarded
-
-
-def start_results_file(chain_steps, config):
-    """
-    Start the post-processing file afresh if the chain grew since it began.
-
-    Everything in the file depends on the chain's length: the groups and
-    regions, the bridge draws (tied to the samples) and the confined local
-    chains (tied to the region boundaries). So a file whose results are for
-    another length (its ``chain_steps``) is deleted together with its local
-    chains' unsaved-steps files, and post-processing starts afresh (TEC-147
-    comment of 2026-12-05). A file without results (an interrupted run) is
-    continued: its local chains resume and its draws are reused. Its chain
-    cannot have grown meanwhile, since a target goes back to sampling only
-    after its completed results were reviewed.
-
-    Args:
-        chain_steps(int):    The chain's current length.
+        rule(RegionRule):    The rule assigning points to regions.
 
         config:    The command line configuration.
     """
 
-    fname = config.postprocess_fname_pattern.format(tic_id=config.tic_id)
-    if not path.exists(fname):
-        return
-    with h5py.File(fname, "r") as results:
-        done_for = results.attrs.get("chain_steps")
-    if done_for is None or int(done_for) == chain_steps:
-        return
-    side_files = glob(f"{path.splitext(fname)[0]}.*.unsaved_steps")
-    for stale_fname in [fname] + side_files:
-        remove(stale_fname)
-    _logger.warning(
-        "TIC %d: the post-processing file %s has results for a chain of %d "
-        "steps, which now has %d: deleted it and %d unsaved-steps files, "
-        "starting afresh.",
-        config.tic_id,
-        repr(fname),
-        done_for,
-        chain_steps,
-        len(side_files),
+    digest = sha1(numpy.ascontiguousarray(rule.labels, dtype=int).tobytes())
+    digest.update(
+        repr(
+            (rule.labels.shape, rule.large_regions, rule.small_regions)
+        ).encode()
     )
+    fingerprint = digest.hexdigest()
+    fname = config.postprocess_fname_pattern.format(tic_id=config.tic_id)
+    makedirs(path.dirname(fname) or ".", exist_ok=True)
+    if path.exists(fname):
+        with h5py.File(fname, "r") as results:
+            done_for = results.attrs.get("chain_steps")
+            if results.attrs.get("region_fingerprint") == fingerprint:
+                return
+        side_files = glob(f"{path.splitext(fname)[0]}.*.unsaved_steps")
+        for stale_fname in [fname] + side_files:
+            remove(stale_fname)
+        _logger.warning(
+            "TIC %d: the post-processing file %s was for other regions than "
+            "those found now (results for a chain of %s steps): deleted it and "
+            "%d unsaved-steps files, starting afresh.",
+            config.tic_id,
+            repr(fname),
+            done_for,
+            len(side_files),
+        )
+    with h5py.File(fname, "a") as results:
+        results.attrs["region_fingerprint"] = fingerprint
 
 
 def declare_converged(main_chain, labels, small_regions, config):
@@ -551,9 +467,7 @@ def declare_converged(main_chain, labels, small_regions, config):
                 f"TIC {config.tic_id}: region {region}, declared converged, "
                 f"is not a small region of this run ({small_regions})."
             )
-        group_input = get_group_input(
-            labels == region, main_chain.positions, main_chain.log_prob, config
-        )
+        group_input = get_group_input(labels, region, main_chain, config)
         with h5py.File(group_input["fname"], "a") as results:
             if group_input["chain_name"] not in results:
                 raise ValueError(
@@ -623,6 +537,12 @@ def save_results(main_chain, grouping, rule, results, config):
                 log_evidence=mass.estimate.log_evidence,
                 error_lower=mass.estimate.error_lower,
                 error_upper=mass.estimate.error_upper,
+                useful_draws=[
+                    get_useful_draws(half) for half, _ in mass.estimate.halves
+                ],
+                num_components=[
+                    components for _, components in mass.estimate.halves
+                ],
                 **get_error_parts(mass.estimate),
             )
         if region in groups:
@@ -641,12 +561,7 @@ def save_results(main_chain, grouping, rule, results, config):
                 for test in groups[region].tests
             ]
         else:
-            group_input = get_group_input(
-                labels == region,
-                main_chain.positions,
-                main_chain.log_prob,
-                config,
-            )
+            group_input = get_group_input(labels, region, main_chain, config)
             pessimistic_weight = get_pessimistic_weight(
                 mass, group_input, config
             )
@@ -669,6 +584,8 @@ def save_results(main_chain, grouping, rule, results, config):
             "chain_steps": main_chain.backend.iteration,
             "burn_in": config.burn_in,
             "thin": config.thin,
+            # The last steps of the chain, which the groups were found from.
+            "grouping_steps": grouping[0].shape[0] * config.thin,
             "seed": config.seed,
             "git_hash": str(
                 git.repo.Repo(
@@ -679,6 +596,10 @@ def save_results(main_chain, grouping, rule, results, config):
             # (see `check_dropped_mass()`).
             "converged": reason == "converged",
             "stop_reason": reason,
+            "dropped_regions": numpy.array(rule.dropped_regions, dtype=int),
+            # Relative to the weight of the heaviest large region.
+            "dropped_weight_limit": rule.dropped_limit,
+            "unweighed_regions": numpy.array(rule.unweighed_regions, dtype=int),
             # The review's settings this run used (postprocess_prsa and
             # postprocess_prsa_regions): a rerun is due when they change.
             "extension_max_draws": config.extension_max_draws,
@@ -694,6 +615,97 @@ def save_results(main_chain, grouping, rule, results, config):
         regions,
         target.budget,
     )
+
+
+def process_regions(main_chain, grouping, config):
+    """
+    Weigh the regions, dividing the small ones as their local chains show.
+
+    Everything after the grouping of the main chain is repeated whenever a
+    small region is divided (see `local_groups.divide_regions()`): right after
+    the local chains first ran, and after their automatic extensions. The
+    local chains only run once the main chain is long or nearly converged (see
+    `extensions.weigh_large_regions()`).
+
+    Args:
+        main_chain(MainChain):    The main chain.
+
+        grouping(tuple):    What `walker_groups.find_groups()` returned.
+
+        config:    The command line configuration.
+
+    Returns:
+        (tuple, RegionRule, dict, (Target, dict, str)):
+            The grouping with the labels after the divisions, the rule
+            assigning points to regions, the dropped excursions' share of each
+            large region's positions (see `regions.build_region_rule()`), and
+            the results (see `save_results()`).
+    """
+
+    def make_rule():
+        """Return the rule for the current labels."""
+
+        return build_region_rule(
+            main_chain,
+            {
+                "splits": grouping[2],
+                "coarse_labels": grouping[1],
+                "labels": grouping[0],
+                "excursions": grouping[4],
+            },
+            config,
+        )
+
+    rule, dropped_fractions = make_rule()
+    start_results_file(rule, config)
+    divided = load_divisions(config)
+    searched = {}
+    while True:
+        if divided is not None:
+            grouping = (divided, *grouping[1:])
+            rule, dropped_fractions = make_rule()
+            remove_moved_chains(main_chain, rule, config)
+        # From here on the labels are the regions: excursions in small regions
+        # given to large ones (TEC-161).
+        convergence = test_groups(
+            main_chain, rule.labels, rule.large_regions, config
+        )
+        drop_negligible(
+            main_chain,
+            rule,
+            grouping[:3],
+            {region: test.discard for region, test in convergence[0].items()},
+            config,
+        )
+        declare_converged(main_chain, rule.labels, rule.small_regions, config)
+        target = weigh_large_regions(main_chain, rule, convergence, config)
+        if target is None:
+            small_samples = resolve_small_groups(
+                main_chain, rule.labels, rule, config
+            )[1]
+            divided = divide_regions(
+                main_chain, grouping[0], rule, searched, config
+            )
+            if divided is not None:
+                continue
+            target = Target(
+                main_chain,
+                (rule.labels, rule),
+                (*convergence, small_samples),
+                config,
+            )
+        reason = finish_target(target, rule, config)
+        # The chains may have been extended.
+        divided = divide_regions(
+            main_chain, grouping[0], rule, searched, config
+        )
+        if divided is None:
+            return (
+                grouping,
+                rule,
+                dropped_fractions,
+                (target, convergence[0], reason),
+            )
 
 
 def main(config, main_chain=None):
@@ -717,8 +729,6 @@ def main(config, main_chain=None):
 
     if main_chain is None:
         main_chain = MainChain(config)
-    if config.local_chains:
-        start_results_file(main_chain.backend.iteration, config)
     _logger.info(
         "TIC %d: %d steps after burn-in %d (every %d), %d walkers.",
         config.tic_id,
@@ -727,65 +737,42 @@ def main(config, main_chain=None):
         config.thin,
         main_chain.positions.shape[1],
     )
-    # Labels, coarse labels, splits, stuck groups, isolated separations.
-    grouping = find_groups(main_chain.positions, main_chain.log_prob, config)
+    window = get_window(main_chain.positions, config.thin)
+    # Labels, coarse labels, splits, isolated separations, excursions.
+    grouping = find_groups(main_chain.positions, config, window)
     labels = grouping[0]
-    move_rates = get_move_rates(main_chain.backend, config.burn_in)
-    discarded = find_discarded_groups(labels, move_rates, config).union(
-        grouping[3]
-    )
     for group in range(labels.max() + 1):
         here = labels == group
         _logger.info(
             "Group %d: %.3f of positions, %d walkers ever, %d always, median "
-            "%g present, median move rate %.3f of all walkers' median%s.",
+            "%g present.",
             group,
             here.mean(),
             here.any(axis=0).sum(),
             here.all(axis=0).sum(),
             numpy.median(here.sum(axis=1)),
-            numpy.median(move_rates[here.any(axis=0)])
-            / numpy.median(move_rates),
-            ": discarded" if group in discarded else "",
         )
     if config.corner_plot_fname is not None:
-        plot_main_chain(main_chain, labels, discarded, config)
+        plot_main_chain(main_chain, labels, set(), config)
     if not config.local_chains:
         return None
-    rule, dropped_fractions = build_region_rule(
-        main_chain,
-        {
-            "splits": grouping[2],
-            "coarse_labels": grouping[1],
-            "labels": labels,
-            "discarded": discarded,
-            "excursions": grouping[5],
-        },
-        config,
-    )
-    # From here on the labels are the regions: excursions in small regions
-    # given to large ones (TEC-161).
-    labels = rule.labels
-    declare_converged(main_chain, labels, rule.small_regions, config)
-    small_samples = resolve_small_groups(main_chain, labels, rule, config)[1]
-    convergence = test_groups(main_chain, labels, rule.large_regions, config)
-    target, reason = finish_target(
-        main_chain, (labels, rule), (*convergence, small_samples), config
+    grouping, rule, dropped_fractions, (target, groups, reason) = (
+        process_regions(main_chain, grouping, config)
     )
     reason = check_dropped_mass(
         dropped_fractions, target.masses, reason, config
     )
     save_results(
         main_chain,
-        (*grouping[:3], grouping[4]),
+        grouping[:4],
         rule,
-        (target, convergence[0], reason),
+        (target, groups, reason),
         config,
     )
     write_parameters(
         config.postprocess_fname_pattern.format(tic_id=config.tic_id),
         get_parameter_summary(
-            main_chain, (labels, rule), (target, convergence[0]), config
+            main_chain, (rule.labels, rule), (target, groups), config
         ),
         config.convergence_quantiles,
     )

@@ -151,6 +151,9 @@ def _sample_region(mixture, region, setting, rng):
             numpy.arange(positions.shape[1]),
             (positions.shape[0] - discard, positions.shape[1]),
         ).flatten(),
+        "steps": numpy.repeat(
+            numpy.arange(positions.shape[0] - discard), positions.shape[1]
+        ),
     }
     return samples, (in_group, quantities, discard)
 
