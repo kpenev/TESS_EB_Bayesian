@@ -152,6 +152,26 @@ repository's ``scripts/`` directory unless stated otherwise.
    post-processing starts afresh; the next sync then deletes the region
    decisions made for the old chain.
 
+   What ``postprocess.py`` does (design and reasons: Jira TEC-164): it splits
+   the walkers' positions into groups at gaps that walkers do not mix across,
+   and weighs the large groups (a median of at least 32 walkers present) by
+   bridge sampling of the main chain. Small groups are dropped as long as
+   their weights cannot add up to more than the accepted error, relative to
+   the heaviest large group. Each other small group gets a local chain, and
+   is divided if that shows separate places: the largest part keeps the
+   group's number, the others get the next free ones.
+   A dropped group's number is not used again, so numbers can be missing from
+   the list of weights.
+
+   Local chains only run if the main chain has at least 1,000,000 steps
+   (``--local-chain-min-main-steps``), or if every error that only more
+   main-chain sampling can reduce is below twice the accepted one
+   (``--local-chain-max-error-factor``). Otherwise the target asks for more
+   main-chain sampling, and its review reason names the small groups that
+   have no weights yet.
+
+   Do not ``git pull`` on Juno while a post-processing job runs there.
+
 7. **Render review panels.** Automatic after a sync (step 5). By hand::
 
        python3 bui/select_ticids/plots.py best --table-name sample_prsa --limit-to-statuses 6 --num-parallel 4
@@ -201,7 +221,9 @@ repository's ``scripts/`` directory unless stated otherwise.
    numbered from 1 in decreasing weight; their weights (adding up to 1) and
    uncertainties are in the SAMPLES header. Each region's samples start at
    its latest start in the error budget. A target is refused if its
-   post-processing is for another chain length or did not finish cleanly.
+   post-processing is for another chain length, did not finish cleanly, or
+   left small groups without weights (step 6): a missing weight never counts
+   as zero.
    Each release is checked against the samples it was drawn from
    (``results/release_checks/tess<TIC>.pdf``, not public): its CDF of each
    parameter, and its fraction of samples below each reviewed quantile
