@@ -1,15 +1,17 @@
 """
 Stage C of TEC-142: a target's error budget and its automatic extensions.
 
-A target with a region whose bridge failed (too few useful draws whatever the
-number of components, see `bridge_sampling.has_failed()`) goes to review at
-once, since its weights mean nothing. Otherwise (TEC-142 comments of
-2026-12-03 on the extensions), with L = ``config.convergence_max_error`` and
-the upper error bounds,
+Small regions get local chains only if the main chain is long or nearly
+converged (see `weigh_large_regions()`). A target with a large region whose
+bridge failed (too few useful draws whatever the number of components, see
+`bridge_sampling.has_failed()`) goes to review at once, since its weights mean
+nothing. Otherwise (TEC-142 comments of 2026-12-03 on the extensions), with
+L = ``config.convergence_max_error`` and the upper error bounds,
 
 1. if sigma_F with unlimited draws and local-chain steps exceeds
    ``config.extension_main_margin`` L at some quantile, only more main-chain
-   sampling can help: stop for review without extending anything;
+   sampling can help: stop for review without extending anything. Otherwise
+   stop for review if the bridge of a small region failed;
 2. while sigma_F with unlimited draws but the current local chains exceeds
    ``config.extension_local_margin`` L somewhere, extend by one run the local
    chain of the small region with the largest local-chain-reducible term at
@@ -162,6 +164,11 @@ class Target:
         return get_group_input(
             self._grouping[0], region, self._main_chain, self._config
         )
+
+    def is_large(self, region):
+        """Return whether the main chain samples a region."""
+
+        return region in self._grouping[1].large_regions
 
     def get_failed_regions(self):
         """Return the regions whose bridge failed (see `has_failed()`)."""
@@ -331,9 +338,9 @@ def _describe_stuck_region(target, row, config):
 
 
 def _describe_failed_regions(target, failed, config):
-    """Return what the review is for when the bridges of regions failed."""
+    """Return which bridges failed, and with how many useful draws."""
 
-    return "review: bridge failed: " + ", ".join(
+    return "bridge failed: " + ", ".join(
         f"region {region} has "
         + " and ".join(
             f"{get_useful_draws(half):.1f}"
@@ -397,17 +404,22 @@ def extend_target(target, config):
     limit = config.convergence_max_error
     while True:
         failed = target.get_failed_regions()
-        if failed:
-            return _describe_failed_regions(target, failed, config)
-        if all(row.converged for row in target.budget):
+        if any(target.is_large(region) for region in failed):
+            return "review: " + _describe_failed_regions(target, failed, config)
+        if not failed and all(row.converged for row in target.budget):
             return "converged"
         worst = _worst(target.budget, "error_unlimited")
+        reviews = []
         if worst.error_unlimited > config.extension_main_margin * limit:
-            return (
-                f"review: main-chain sampling ({worst.quantity} "
+            reviews.append(
+                f"main-chain sampling ({worst.quantity} "
                 f"{worst.level:g} quantile: {worst.error_unlimited:.4f} with "
                 "unlimited draws and local-chain steps)"
             )
+        if failed:
+            reviews.append(_describe_failed_regions(target, failed, config))
+        if reviews:
+            return "review: " + "; ".join(reviews)
         worst = _worst(target.budget, "error_unlimited_draws")
         if worst.error_unlimited_draws > config.extension_local_margin * limit:
             choice = _choose_local_region(target, config)
@@ -440,20 +452,101 @@ def extend_target(target, config):
         target.add_draws(region, batches)
 
 
-def finish_target(main_chain, grouping, convergence, config):
+def weigh_large_regions(main_chain, rule, convergence, config):
     """
-    Bridge a target's regions, extend them as needed, and log the budget.
+    Set the small regions aside if the main chain needs sampling first.
+
+    More main-chain sampling changes the regions, so local chains are only
+    worth their time if the main chain is long, or so close to converged that
+    the review may accept it: with at least
+    ``config.local_chain_min_main_steps`` steps, or with all errors that only
+    more main-chain sampling can reduce below
+    ``config.local_chain_max_error_factor`` times
+    ``config.convergence_max_error``, from the large regions alone (TEC-164
+    design comment, step 6).
 
     Args:
-        main_chain, grouping, convergence, config:    See `Target`.
+        main_chain(MainChain):    The main chain.
+
+        rule(RegionRule):    Assigns points to regions; if the local chains
+            have to wait, its small regions move to its
+            ``unweighed_regions``.
+
+        convergence((dict, dict)):    What `group_convergence.test_groups()`
+            returned for the large regions.
+
+        config:    The command line configuration.
 
     Returns:
-        (Target, str):    The target, with its final masses and budget, and
-        why the extensions stopped (see `extend_target()`).
+        Target or None:    The target with only its large regions, or None if
+        there are small regions to run local chains for.
     """
 
-    target = Target(main_chain, grouping, convergence, config)
+    small_regions = rule.small_regions
+    if (
+        small_regions
+        and main_chain.backend.iteration >= config.local_chain_min_main_steps
+    ):
+        return None
+    rule.unweighed_regions = small_regions
+    target = Target(main_chain, (rule.labels, rule), (*convergence, {}), config)
+    if not small_regions:
+        return target
+    worst = _worst(target.budget, "error_unlimited")
+    max_error = (
+        config.local_chain_max_error_factor * config.convergence_max_error
+    )
+    wait = worst.error_unlimited >= max_error
+    _logger.info(
+        "TIC %d: local chains of small regions %s %s: the main chain has %d "
+        "steps (enough: %d), and its largest error is %.4f, at the %s %g "
+        "quantile (limit %g).",
+        config.tic_id,
+        small_regions,
+        "wait for more main-chain sampling" if wait else "run",
+        main_chain.backend.iteration,
+        config.local_chain_min_main_steps,
+        worst.error_unlimited,
+        worst.quantity,
+        worst.level,
+        max_error,
+    )
+    if wait:
+        return target
+    rule.unweighed_regions = []
+    return None
+
+
+def finish_target(target, rule, config):
+    """
+    Extend a target's regions as needed, and log the budget.
+
+    Args:
+        target(Target):    The target, bridged and with its budget.
+
+        rule(RegionRule):    Its rule assigning points to regions.
+
+        config:    The command line configuration.
+
+    Returns:
+        str:    Why the extensions stopped (see `extend_target()`), with the
+        small regions left without weights.
+
+    Raises:
+        RuntimeError:    If the target converged without the weights of some
+            small regions.
+    """
+
     reason = extend_target(target, config)
+    if rule.unweighed_regions:
+        if reason == "converged":
+            raise RuntimeError(
+                f"TIC {config.tic_id} converged although its small regions "
+                f"{rule.unweighed_regions} have no weights."
+            )
+        reason += "; no local chains yet for small regions " + ", ".join(
+            str(region) for region in rule.unweighed_regions
+        )
     log_budget(target.budget, config.tic_id, config.thin)
     _logger.info("TIC %d: %s.", config.tic_id, reason)
-    return target, reason
+    return reason

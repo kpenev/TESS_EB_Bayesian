@@ -47,14 +47,19 @@ class RegionRule:  # pylint: disable=too-many-instance-attributes
     Attributes:
         large_regions(list):    The large regions (group labels), sorted.
 
-        small_regions(list):    The small regions that are not dropped
-            (group labels), sorted.
+        small_regions(list):    The small regions that are neither dropped
+            nor left without weights (group labels), sorted.
 
         dropped_regions(list):    The small regions dropped with
             `drop_small()`, sorted. The rule still assigns points to them.
 
         dropped_limit(float):    The most they can weigh together, relative
             to the heaviest large region (see `negligible_groups.py`).
+
+        unweighed_regions(list):    The small regions left without weights,
+            since the main chain needs more sampling first (see
+            `extensions.weigh_large_regions()`), sorted. The rule still
+            assigns points to them.
 
         leaf_regions(dict):    The large regions each 1a leaf holds, sorted.
 
@@ -95,6 +100,7 @@ class RegionRule:  # pylint: disable=too-many-instance-attributes
         )
         self.dropped_regions = []
         self.dropped_limit = 0.0
+        self.unweighed_regions = []
         self.labels = grouping["labels"]
         self._splits = [split for split in grouping["splits"] if split["kept"]]
         in_large = numpy.isin(grouping["labels"], grouping["large_groups"])
@@ -166,9 +172,13 @@ class RegionRule:  # pylint: disable=too-many-instance-attributes
 
     @property
     def small_regions(self):
-        """The small regions that are not dropped (group labels), sorted."""
+        """The small regions that get weights (group labels), sorted."""
 
-        return sorted(set(self._small_regions) - set(self.dropped_regions))
+        return sorted(
+            set(self._small_regions)
+            - set(self.dropped_regions)
+            - set(self.unweighed_regions)
+        )
 
     def drop_small(self, regions, limit):
         """

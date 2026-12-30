@@ -138,6 +138,8 @@ def _get_config(directory, *options):
             "--bridge-max-components=2",
             "--bridge-mixture-inits=1",
             "--local-chain-max-steps=3000",
+            # Whatever the main chain's errors.
+            "--local-chain-min-main-steps=0",
             f"--samples-fname-pattern={directory}/{{tic_id}}_samples.h5",
             f"--postprocess-fname-pattern={directory}/{{tic_id}}_post.h5",
             *options,

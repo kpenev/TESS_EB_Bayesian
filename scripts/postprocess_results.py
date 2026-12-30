@@ -271,12 +271,14 @@ def write_results(fname, provenance, labels, regions, budget):
             stopped: "converged", or what the review is for),
             ``dropped_regions`` and ``dropped_weight_limit`` (the small
             regions that cannot matter and the sum of their upper limits, see
-            `negligible_groups.drop_negligible()`).
+            `negligible_groups.drop_negligible()`), ``unweighed_regions`` (the
+            small regions whose local chains wait for more main-chain
+            sampling, see `extensions.weigh_large_regions()`).
 
         labels(array):    The region of each main-chain position after the
             burn-in (thinned), shape (steps, walkers); positions in no region
-            (dropped small groups) are labelled by their group anyway, and are
-            not in ``regions``.
+            (dropped or unweighed small groups) are labelled by their group
+            anyway, and are not in ``regions``.
 
         regions(dict):    For each region, its attributes (``weight``,
             ``log_evidence``, the errors, ``chain_fraction``, ``large``,

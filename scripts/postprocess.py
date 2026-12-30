@@ -24,7 +24,12 @@ import numpy
 
 from bridge_sampling import get_useful_draws
 from corner_plot import plot_main_chain
-from extensions import finish_target, get_pessimistic_weight
+from extensions import (
+    Target,
+    finish_target,
+    get_pessimistic_weight,
+    weigh_large_regions,
+)
 from group_convergence import test_groups
 from local_groups import (
     divide_regions,
@@ -179,6 +184,23 @@ def parse_command_line(args=None):
         default=5000,
         help="At most this many steps are added to a local chain per run; "
         "an unconverged one is resumed by the next run.",
+    )
+    parser.add_argument(
+        "--local-chain-min-main-steps",
+        type=int,
+        default=1000000,
+        help="Local chains always run if the main chain has at least this "
+        "many steps (with the burn-in).",
+    )
+    parser.add_argument(
+        "--local-chain-max-error-factor",
+        type=float,
+        default=2.0,
+        help="With a shorter main chain, local chains run only if the errors "
+        "that only more main-chain sampling can reduce are below this times "
+        "--convergence-max-error at every quantile, from the large groups "
+        "alone. Otherwise the target needs main-chain sampling first, which "
+        "would change the groups. Above 1.",
     )
     parser.add_argument(
         "--leak-percentile",
@@ -360,6 +382,8 @@ def parse_command_line(args=None):
         parser.error(
             "--extension-local-margin must be at least --extension-main-margin."
         )
+    if config.local_chain_max_error_factor <= 1:
+        parser.error("--local-chain-max-error-factor must be above 1.")
     return config
 
 
@@ -575,6 +599,7 @@ def save_results(main_chain, grouping, rule, results, config):
             "dropped_regions": numpy.array(rule.dropped_regions, dtype=int),
             # Relative to the weight of the heaviest large region.
             "dropped_weight_limit": rule.dropped_limit,
+            "unweighed_regions": numpy.array(rule.unweighed_regions, dtype=int),
             # The review's settings this run used (postprocess_prsa and
             # postprocess_prsa_regions): a rerun is due when they change.
             "extension_max_draws": config.extension_max_draws,
@@ -598,7 +623,9 @@ def process_regions(main_chain, grouping, config):
 
     Everything after the grouping of the main chain is repeated whenever a
     small region is divided (see `local_groups.divide_regions()`): right after
-    the local chains first ran, and after their automatic extensions.
+    the local chains first ran, and after their automatic extensions. The
+    local chains only run once the main chain is long or nearly converged (see
+    `extensions.weigh_large_regions()`).
 
     Args:
         main_chain(MainChain):    The main chain.
@@ -651,20 +678,23 @@ def process_regions(main_chain, grouping, config):
             config,
         )
         declare_converged(main_chain, rule.labels, rule.small_regions, config)
-        small_samples = resolve_small_groups(
-            main_chain, rule.labels, rule, config
-        )[1]
-        divided = divide_regions(
-            main_chain, grouping[0], rule, searched, config
-        )
-        if divided is not None:
-            continue
-        target, reason = finish_target(
-            main_chain,
-            (rule.labels, rule),
-            (*convergence, small_samples),
-            config,
-        )
+        target = weigh_large_regions(main_chain, rule, convergence, config)
+        if target is None:
+            small_samples = resolve_small_groups(
+                main_chain, rule.labels, rule, config
+            )[1]
+            divided = divide_regions(
+                main_chain, grouping[0], rule, searched, config
+            )
+            if divided is not None:
+                continue
+            target = Target(
+                main_chain,
+                (rule.labels, rule),
+                (*convergence, small_samples),
+                config,
+            )
+        reason = finish_target(target, rule, config)
         # The chains may have been extended.
         divided = divide_regions(
             main_chain, grouping[0], rule, searched, config
