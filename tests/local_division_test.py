@@ -24,6 +24,7 @@ with CASE one of negligible, matters and single (all if omitted).
 """
 
 import logging
+from os import path
 import sys
 from tempfile import mkdtemp
 
@@ -32,10 +33,13 @@ import h5py
 import numpy
 from scipy.special import logsumexp
 
+from corner_plot import plot_main_chain
 from hacked_emcee_hdf5_backend import HDFBackend
 from local_chain import get_backend, get_group_input, starts_group
 from main_chain import MainChain
-from postprocess import parse_command_line, process_regions
+from postprocess import parse_command_line, process_regions, save_results
+from parameter_summary import get_parameter_summary
+from postprocess_results import read_results, write_parameters
 from slow_directions import count_correlation_times
 from walker_groups import find_groups
 
@@ -231,6 +235,10 @@ def _get_config():
             "--local-chain-min-main-steps=0",
             f"--samples-fname-pattern={directory}/{{tic_id}}_samples.h5",
             f"--postprocess-fname-pattern={directory}/{{tic_id}}_post.h5",
+            f"--corner-plot-fname={directory}/corner.png",
+            # The parameters that separate the modes.
+            "--chain-expression=mtotal=mtotal",
+            "--chain-expression=mratio=mratio",
         ]
     )
 
@@ -266,10 +274,39 @@ def _check_starts(case, region_modes, config):
         for region, positions in starts.items()
     }
     return _report(
-        f"{case}: 64 starting positions in each new region's own mode",
-        modes == {region: region_modes[region] for region in (2, 3)}
+        f"{case}: 64 starting positions in each part's own mode",
+        modes == {region: region_modes[region] for region in (1, 2)}
         and all(len(positions) == 64 for positions in starts.values()),
         f"modes by region {modes}",
+    )
+
+
+def _check_plot(case, main_chain, processed, config):
+    """Check that the review's corner plot can be made from the results."""
+
+    grouping, rule, _, results = processed
+    fname = config.postprocess_fname_pattern.format(tic_id=1)
+    save_results(main_chain, grouping[:4], rule, results, config)
+    write_parameters(
+        fname,
+        get_parameter_summary(
+            main_chain, (rule.labels, rule), results[:2], config
+        ),
+        config.convergence_quantiles,
+    )
+    plot_main_chain(
+        main_chain,
+        rule.labels,
+        set(rule.dropped_regions),
+        config,
+        read_results(fname),
+    )
+    numbers = numpy.unique(rule.labels).tolist()
+    return _report(
+        f"{case}: no gaps in the region numbers, and a corner plot",
+        numbers == list(range(len(numbers)))
+        and path.exists(config.corner_plot_fname),
+        f"regions {numbers}, {config.corner_plot_fname}",
     )
 
 
@@ -287,9 +324,8 @@ def _run_case(case):
     )
     main_chain = _ToyMainChain(config, log_probability)
     grouping = _group(positions, modes, config)
-    rule, _, (target, _, reason) = process_regions(
-        main_chain, grouping, config
-    )[1:]
+    processed = process_regions(main_chain, grouping, config)
+    rule, _, (target, _, reason) = processed[1:]
     region_modes = _get_region_modes(rule.labels, modes)
     print(f"{case}: {reason}")
     results = [
@@ -330,6 +366,7 @@ def _run_case(case):
             f"mode: (weight, expected, pull): {pulls}",
         )
     )
+    results.append(_check_plot(case, main_chain, processed, config))
     repeated = process_regions(main_chain, grouping, config)
     results.append(
         _report(

@@ -174,9 +174,38 @@ def _divide_region(main_chain, labels, group_input, region, config):
     ]
 
 
+def _number_parts(parts, region, next_number):
+    """
+    Return the region number of each part of a divided region.
+
+    Args:
+        parts(array):    The part, numbered from 0, of each of the region's
+            main-chain positions.
+
+        region(int):    The region divided: the largest part keeps its number.
+
+        next_number(int):    The first number not used by any region: the
+            other parts get this and the following ones, largest first.
+
+    Returns:
+        array:    The numbers, by part.
+    """
+
+    order = numpy.argsort(-numpy.bincount(parts), kind="stable")
+    numbers = numpy.empty(order.size, dtype=int)
+    numbers[order] = [
+        region,
+        *range(next_number, next_number + order.size - 1),
+    ]
+    return numbers
+
+
 def divide_regions(main_chain, labels, rule, searched, config):
     """
     Divide each small region whose local chain shows separate groups.
+
+    The part with the most main-chain positions keeps the region's number; the
+    others get the next free ones, so the numbers have no gaps.
 
     What the post-processing file holds for the regions before is removed,
     except the local chains of the regions that are not divided. The new
@@ -194,7 +223,8 @@ def divide_regions(main_chain, labels, rule, searched, config):
 
         searched(dict):    The number of steps of each region's local chain
             when it was last searched, updated here: a chain is only searched
-            again if it grew.
+            again if it grew. Those of divided regions are removed, since
+            their numbers then stand for a part, with a chain of its own.
 
         config:    The command line configuration.
 
@@ -218,16 +248,18 @@ def divide_regions(main_chain, labels, rule, searched, config):
         if division is None:
             kept_chains[region] = group_input["chain_name"]
             continue
-        # All parts get new numbers: nothing stored is for them.
-        first = new_labels.max() + 1
-        new_labels[labels == region] = first + division[0]
-        starts.update(enumerate(division[1], first))
+        # What the file holds for the region is removed below: none of it is
+        # for the part that keeps the number.
+        del searched[region]
+        numbers = _number_parts(division[0], region, new_labels.max() + 1)
+        new_labels[labels == region] = numbers[division[0]]
+        starts.update(zip(numbers.tolist(), division[1]))
         stale_fnames.append(group_input["unsaved_steps_fname"])
         _logger.info(
             "Region %d is divided by its local chain into regions %s, with %s "
             "main-chain positions.",
             region,
-            list(range(first, new_labels.max() + 1)),
+            numbers.tolist(),
             numpy.bincount(division[0]).tolist(),
         )
     if not stale_fnames:
@@ -255,8 +287,8 @@ def _store_division(fname, labels, kept_chains, starts):
 
         kept_chains(dict):    The names of the local chains to keep, by region.
 
-        starts(dict):    The positions to start the local chain of each new
-            region from.
+        starts(dict):    The positions to start the local chain of each part
+            of the divided regions from, by its number.
     """
 
     kept = set(kept_chains.values()) | {
