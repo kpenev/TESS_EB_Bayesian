@@ -17,6 +17,9 @@ far apart, which no walker leaves. Criteria, fixed beforehand:
 
 4.  A half that only holds walkers before the window is not a group.
 
+5.  If no correlation time can be measured, the window is the whole chain if
+    that is only a few lags long, and an error if it is long.
+
 Run from scripts/ with PYTHONPATH=. (about a minute).
 """
 
@@ -61,9 +64,35 @@ def make_chain(times, num_steps, rng, num_walkers=128):
     return positions @ rng.normal(size=(times.size,) * 2), in_second
 
 
+def check_unmeasurable(lag=50):
+    """Test the window if no correlation time can be measured (criterion 5)."""
+
+    rng = numpy.random.default_rng(0)
+    short = make_chain(numpy.full(4, 0.3 * lag), int(2.14 * lag), rng)[0]
+    # Every parameter of every walker changes sign after one lag.
+    phases = rng.uniform(0, 2 * numpy.pi, size=(128, 4))
+    steps = numpy.arange(40 * lag).reshape(-1, 1, 1)
+    flipping = numpy.cos(numpy.pi * steps / lag + phases)
+    for positions in (short, flipping):
+        try:
+            get_correlation_time(positions, lag)
+        except ValueError as error:
+            print(error)
+        else:
+            raise AssertionError("A correlation time was measured.")
+
+    assert get_window(short, 1, lag=lag) == short.shape[0]
+    try:
+        get_window(flipping, 1, lag=lag)
+    except ValueError:
+        return
+    raise AssertionError("The long chain got a window.")
+
+
 def main():
     """Run the test."""
 
+    check_unmeasurable()
     rng = numpy.random.default_rng(0)
     config = parse_command_line(["1", "--thin", "1", "--burn-in", "0"])
     times = numpy.array([10.0, 20.0, 40.0, 100.0])

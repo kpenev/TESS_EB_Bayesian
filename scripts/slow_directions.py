@@ -128,8 +128,9 @@ def get_correlation_time(positions, lag, max_steps=7000, in_group=None):
         directions.
 
     Raises:
-        ValueError:    If positions a lag apart are not correlated: the
-            correlation time is then too short to measure at this lag.
+        ValueError:    If positions a lag apart are not correlated: either the
+            correlation time is too short to measure at this lag, or the chain
+            is only a few lags long (see `get_window()`).
     """
 
     stride = max(1, positions.shape[0] // max_steps)
@@ -213,7 +214,7 @@ def count_correlation_times(positions, in_group, lag_fraction=0.05):
         return numpy.inf
 
 
-def get_window(positions, thin, num_times=5, lag=10000):
+def get_window(positions, thin, num_times=5, lag=10000, min_lags=10):
     """
     Return how many of the last steps to find the groups from.
 
@@ -221,6 +222,10 @@ def get_window(positions, thin, num_times=5, lag=10000):
     the chain, or all of it after the burn-in if that is shorter. The
     correlation time is measured on the whole chain: in a short part of it,
     each walker's mean follows the walker's slow drift.
+
+    If it cannot be measured in a chain of only a few lags, all of the chain
+    is used too: subtracting each walker's mean lowers the correlations, the
+    more so the shorter the chain, and can make them all negative.
 
     Args:
         positions(array):    The walker positions after the burn-in
@@ -233,12 +238,31 @@ def get_window(positions, thin, num_times=5, lag=10000):
         lag(int):    The lag at which to measure the correlation time, in
             steps of the chain.
 
+        min_lags(float):    A chain of at least this many lags must have a
+            measurable correlation time.
+
     Returns:
         int:    The number of (thinned) steps.
+
+    Raises:
+        ValueError:    If the correlation time of a chain of at least
+            ``min_lags`` lags cannot be measured.
     """
 
     num_steps = positions.shape[0]
-    correlation_time = get_correlation_time(positions, max(1, lag // thin))
+    lag = max(1, lag // thin)
+    try:
+        correlation_time = get_correlation_time(positions, lag)
+    except ValueError as error:
+        if num_steps >= min_lags * lag:
+            raise
+        _logger.warning(
+            "Using all %d steps after the burn-in, too few to measure the "
+            "correlation time: %s",
+            num_steps * thin,
+            error,
+        )
+        correlation_time = numpy.inf
     window = int(min(num_steps, numpy.ceil(num_times * correlation_time)))
     _logger.info(
         "Correlation time of the slowest direction: %.0f steps. Groups are "
