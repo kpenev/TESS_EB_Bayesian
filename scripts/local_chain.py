@@ -144,55 +144,49 @@ class ConfinedLogProbability:
         return self._num_outside / max(self._num_proposals, 1)
 
 
-def get_starting_offsets(distinct, widths, num_walkers, rng, **spreads):
+def get_starting_offsets(centers, widths, rng, unexplored=1e-3):
     """
-    Return the random offsets of starting walkers from a group's positions.
+    Return the random offsets of starting walkers from their positions.
 
-    A few walkers' positions may not cover every direction, and the stretch
-    move never leaves the directions the walkers cover. So the walkers get
-    offsets of ``unexplored`` along each principal direction in which the
-    positions spread less than that, both in units of ``widths``. If walkers
-    have to share positions, they also get offsets of ``jitter`` times the
-    positions' own spread in the other directions.
+    The positions may not cover every direction, and the stretch move never
+    leaves the directions the walkers cover. So the walkers get offsets of
+    ``unexplored`` along each principal direction in which the positions
+    spread less than that, both in units of ``widths``. What counts are the
+    positions the walkers start from, not all of the group's: some directions
+    may be covered only by a few positions that were not chosen. Walkers that
+    share a position need nothing more: if the positions cover every
+    direction, so do the walkers, and they part as they accept moves.
 
     Args:
-        distinct(array):    The group's distinct positions, one per row.
+        centers(array):    The position each walker starts from, one per row,
+            possibly repeated.
 
         widths(array):    The large group's width in each parameter.
 
-        num_walkers(int):    How many walkers to start.
-
         rng(numpy.random.Generator):    Draws the offsets.
 
-        spreads:    ``unexplored`` (default 1e-3) and ``jitter`` (default
-            0.1).
+        unexplored(float):    See above.
 
     Returns:
         array:    The offsets, one row per walker.
     """
 
-    unexplored = spreads.get("unexplored", 1e-3)
     singular, directions = numpy.linalg.svd(
-        (distinct - distinct.mean(axis=0)) / widths, full_matrices=True
+        (centers - centers.mean(axis=0)) / widths, full_matrices=True
     )[1:]
-    own_spreads = numpy.zeros(distinct.shape[1])
-    own_spreads[: singular.size] = singular / numpy.sqrt(len(distinct))
-    covered = own_spreads >= unexplored
+    spreads = numpy.zeros(centers.shape[1])
+    spreads[: singular.size] = singular / numpy.sqrt(len(centers))
+    covered = spreads >= unexplored
     _logger.info(
         "Local chain starts from %d distinct positions, covering %d of %d "
         "directions.",
-        len(distinct),
+        len(numpy.unique(centers, axis=0)),
         covered.sum(),
         covered.size,
     )
-    jitter = (
-        spreads.get("jitter", 0.1) * own_spreads
-        if len(distinct) < num_walkers
-        else 0.0
-    )
     return (
-        rng.standard_normal((num_walkers, covered.size))
-        * numpy.where(covered, jitter, unexplored)
+        rng.standard_normal(centers.shape)
+        * numpy.where(covered, 0.0, unexplored)
         @ directions
         * widths
     )
@@ -212,7 +206,8 @@ def _choose_centers(owners, num_walkers, rng):
     Returns:
         array:    The indices of the chosen positions: one of each owner (of
         ``num_walkers`` of them if there are more), the others chosen among
-        all remaining positions, repeated only if there are too few.
+        all remaining positions. If there are too few, all are used, and then
+        repeated as evenly as possible.
     """
 
     chosen = numpy.array(
@@ -224,7 +219,10 @@ def _choose_centers(owners, num_walkers, rng):
     others = numpy.setdiff1d(numpy.arange(owners.size), chosen)
     missing = num_walkers - chosen.size
     if others.size < missing:
-        return numpy.append(chosen, rng.choice(owners.size, missing))
+        repeated = numpy.resize(
+            rng.permutation(owners.size), missing - others.size
+        )
+        return numpy.concatenate((chosen, others, repeated))
     return numpy.append(chosen, rng.choice(others, missing, replace=False))
 
 
@@ -263,7 +261,7 @@ def get_starting_walkers(group, num_walkers, rng, evaluate, max_halvings=30):
     centers = distinct[
         _choose_centers(group["owners"][index], num_walkers, rng)
     ]
-    offsets = get_starting_offsets(distinct, group["widths"], num_walkers, rng)
+    offsets = get_starting_offsets(centers, group["widths"], rng)
     pending = numpy.arange(num_walkers)
     for _ in range(max_halvings):
         log_prob = numpy.asarray(evaluate(centers[pending] + offsets[pending]))
