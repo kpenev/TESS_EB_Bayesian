@@ -53,7 +53,7 @@ def _run(directory, output, *options):
             # Each mode is a Gaussian.
             "--bridge-max-components=2",
             "--bridge-mixture-inits=1",
-            "--local-chain-max-steps=500",
+            "--local-chain-run-steps=500",
             "--extension-max-local-steps=500",
             f"--samples-fname-pattern={directory}/{{tic_id}}_samples.h5",
             f"--postprocess-fname-pattern={directory}/{output}.h5",

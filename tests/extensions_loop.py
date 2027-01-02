@@ -26,7 +26,7 @@ _config = SimpleNamespace(
     extension_local_margin=0.9,
     extension_max_draws=50000,
     extension_max_local_steps=20000,
-    local_chain_max_steps=5000,
+    local_chain_run_steps=5000,
     bridge_min_useful_draws=10,
 )
 
@@ -138,7 +138,7 @@ class _MockTarget:
 
         assert self.is_extendable(region)
         assert self._steps[region] < _config.extension_max_local_steps
-        self._steps[region] += _config.local_chain_max_steps
+        self._steps[region] += _config.local_chain_run_steps
         self.actions.append(("local", region, self._steps[region]))
         self.budget = self._get_budget()
 

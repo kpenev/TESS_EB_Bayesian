@@ -179,11 +179,12 @@ def parse_command_line(args=None):
         help="Local chains run this many steps between convergence checks.",
     )
     parser.add_argument(
-        "--local-chain-max-steps",
+        "--local-chain-run-steps",
         type=int,
         default=5000,
-        help="At most this many steps are added to a local chain per run; "
-        "an unconverged one is resumed by the next run.",
+        help="Each run adds this many steps to a local chain, or fewer if it "
+        "converges sooner (extensions always add all of them). An unconverged "
+        "chain is resumed by the next run.",
     )
     parser.add_argument(
         "--local-chain-min-main-steps",

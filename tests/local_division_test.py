@@ -233,7 +233,7 @@ def _get_config():
             # At about 4 correlation times, the bridge's log evidence is 0.02
             # too low: its halves share the ensemble's fluctuations.
             "--local-chain-block=4000",
-            "--local-chain-max-steps=4000",
+            "--local-chain-run-steps=4000",
             # Whatever the main chain's errors.
             "--local-chain-min-main-steps=0",
             f"--samples-fname-pattern={directory}/{{tic_id}}_samples.h5",

@@ -460,7 +460,7 @@ def run_local_chain(group, in_region, log_likelihood, config, extend=False):
     for the large groups (`group_convergence.test_group()`, with all the
     chain's walkers in the region): "converged", the steps after the discard
     (stored with the chain) are samples of the posterior restricted to the
-    region. Or until ``config.local_chain_max_steps`` steps were added in
+    region. Or until ``config.local_chain_run_steps`` steps were added in
     this call ("unresolved": resumed next time). A chain declared converged
     by hand needs a discard set too. The chain is confined to the region
     (`ConfinedLogProbability`), so it cannot leak; the fraction of points it
@@ -520,7 +520,7 @@ def run_local_chain(group, in_region, log_likelihood, config, extend=False):
         )
         verdict = "unresolved"
         for _ in range(
-            config.local_chain_max_steps // config.local_chain_block
+            config.local_chain_run_steps // config.local_chain_block
         ):
             sampler.run_mcmc(state, config.local_chain_block)
             state = None
