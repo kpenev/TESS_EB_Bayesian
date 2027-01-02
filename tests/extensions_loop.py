@@ -46,11 +46,13 @@ class _MockTarget:
             declared([str]):    The small regions whose local chains were
                 declared converged by hand.
 
-            failed([str]):    The regions whose bridges failed.
+            failed(dict):    The regions whose bridges fail, and for each the
+                local-chain steps from which its bridge works (infinity if it
+                always fails).
         """
 
         self._model = model
-        self._failed = list(failed)
+        self._failed = dict(failed)
         half = SimpleNamespace(draw_variance=1.0)
         bridge = SimpleNamespace(halves=[(half, 1), (half, 1)])
         self.masses = {
@@ -107,14 +109,18 @@ class _MockTarget:
         return self._batches[region]
 
     def get_failed_regions(self):
-        """Return the regions whose bridge failed."""
+        """Return the regions whose bridge fails with the current chains."""
 
-        return self._failed
+        return [
+            region
+            for region, needed in self._failed.items()
+            if self._steps.get(region, 0) < needed
+        ]
 
     def is_large(self, region):
         """Return whether the main chain samples a region."""
 
-        return region != "small"
+        return region not in self._steps
 
     def get_local_steps(self, region):
         """Return a small region's local-chain steps."""
@@ -194,21 +200,76 @@ def main():
         ),
         _check(
             "main-chain part too large, a small region's bridge failed",
-            _MockTarget(_model(7.0, 1.0, (5.0, 1.0, 0.5)), failed=("small",)),
+            _MockTarget(
+                _model(7.0, 1.0, (5.0, 1.0, 0.5)), failed={"small": numpy.inf}
+            ),
             "review: main-chain sampling (x 0.5 quantile: 0.0084 with "
             "unlimited draws and local-chain steps); bridge failed: region "
             "small has",
             lambda actions: not actions,
         ),
         _check(
-            "converged except for a small region's failed bridge",
-            _MockTarget(_model(1.0, 1.0, (1.0, 1.0, 0.5)), failed=("small",)),
+            "converged except for a small region's bridge, which always fails",
+            _MockTarget(
+                _model(1.0, 1.0, (1.0, 1.0, 0.5)), failed={"small": numpy.inf}
+            ),
+            "review: bridge failed: region small has",
+            lambda actions: actions
+            == [("local", "small", steps) for steps in (10000, 15000, 20000)],
+        ),
+        _check(
+            "a small region's bridge works once its chain is long enough",
+            _MockTarget(
+                _model(1.0, 1.0, (1.0, 1.0, 0.5)), failed={"small": 15000}
+            ),
+            "converged",
+            lambda actions: actions
+            == [("local", "small", steps) for steps in (10000, 15000)],
+        ),
+        _check(
+            "a small region's bridge works, then its errors need more steps",
+            _MockTarget(
+                _model(4.0, 12.0, (1.0, 1.0, 1.0)), failed={"small": 10000}
+            ),
+            "converged",
+            lambda actions: actions
+            == [("local", "small", steps) for steps in (10000, 15000)],
+        ),
+        _check(
+            "a small region's bridge failed, its chain declared converged",
+            _MockTarget(
+                _model(1.0, 1.0, (1.0, 1.0, 0.5)),
+                declared=("small",),
+                failed={"small": numpy.inf},
+            ),
+            "review: bridge failed: region small has",
+            lambda actions: not actions,
+        ),
+        _check(
+            "one small region's bridge always fails, another's recovers",
+            _MockTarget(
+                _model(1.0, {"small": 1.0, "other": 1.0}, (1.0, 1.0, 0.5)),
+                failed={"small": numpy.inf, "other": 10000},
+            ),
+            "review: bridge failed: region small has",
+            lambda actions: actions
+            == [("local", "small", steps) for steps in (10000, 15000, 20000)]
+            + [("local", "other", 10000)],
+        ),
+        _check(
+            "the bridges of a large and a small region failed",
+            _MockTarget(
+                _model(1.0, 1.0, (1.0, 1.0, 0.5)),
+                failed={"small": 10000, "large": numpy.inf},
+            ),
             "review: bridge failed: region small has",
             lambda actions: not actions,
         ),
         _check(
             "main-chain part too large, a large region's bridge failed",
-            _MockTarget(_model(7.0, 1.0, (5.0, 1.0, 0.5)), failed=("large",)),
+            _MockTarget(
+                _model(7.0, 1.0, (5.0, 1.0, 0.5)), failed={"large": numpy.inf}
+            ),
             "review: bridge failed: region large has",
             lambda actions: not actions,
         ),

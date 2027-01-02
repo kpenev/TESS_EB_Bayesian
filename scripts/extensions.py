@@ -10,8 +10,12 @@ L = ``config.convergence_max_error`` and the upper error bounds,
 
 1. if sigma_F with unlimited draws and local-chain steps exceeds
    ``config.extension_main_margin`` L at some quantile, only more main-chain
-   sampling can help: stop for review without extending anything. Otherwise
-   stop for review if the bridge of a small region failed;
+   sampling can help: stop for review without extending anything. Otherwise,
+   while the bridge of a small region fails, extend its local chain by one run
+   and re-bridge it: a longer chain has the distinct positions to fit more
+   Gaussians, which a region of a complicated shape needs. Stop for review
+   once every region whose bridge fails is at
+   ``config.extension_max_local_steps`` (or its chain was declared converged);
 2. while sigma_F with unlimited draws but the current local chains exceeds
    ``config.extension_local_margin`` L somewhere, extend by one run the local
    chain of the small region with the largest local-chain-reducible term at
@@ -265,17 +269,31 @@ def _worst(budget, column):
     return max(budget, key=lambda row: getattr(row, column))
 
 
+def _may_extend(target, region, config):
+    """
+    Return whether a small region's local chain may get more steps.
+
+    It may unless it was declared converged, or has
+    ``config.extension_max_local_steps``.
+    """
+
+    return (
+        target.is_extendable(region)
+        and target.get_local_steps(region) < config.extension_max_local_steps
+    )
+
+
 def _choose_local_region(target, config):
     """
     Return the small region whose local chain to extend next, and for what.
 
     The quantiles beyond the local-chain margin are tried worst first. At
     each, the region is the one with the largest local-chain term of those
-    whose chain may still be extended: neither declared converged nor at
-    ``config.extension_max_local_steps``. The other regions do not stop it
-    from being extended, although the target cannot pass before they do: its
-    weight is needed for the review. But a quantile that would be within the
-    margin without their terms is skipped, since then only they need steps.
+    whose chain may still be extended (see `_may_extend()`). The others do not
+    stop it from being extended, although the target cannot pass before they
+    do: its weight is needed for the review. But a quantile that would be
+    within the margin without their terms is skipped, since then only they
+    need steps.
 
     Args:
         target(Target):    The target, bridged and with its budget.
@@ -299,11 +317,7 @@ def _choose_local_region(target, config):
             if parts[1] > 0
         }
         candidates = [
-            region
-            for region in terms
-            if target.is_extendable(region)
-            and target.get_local_steps(region)
-            < config.extension_max_local_steps
+            region for region in terms if _may_extend(target, region, config)
         ]
         stuck = sum(
             term for region, term in terms.items() if region not in candidates
@@ -416,6 +430,17 @@ def extend_target(target, config):
                 f"{worst.level:g} quantile: {worst.error_unlimited:.4f} with "
                 "unlimited draws and local-chain steps)"
             )
+        extendable = [
+            region for region in failed if _may_extend(target, region, config)
+        ]
+        if extendable and not reviews:
+            _logger.info(
+                "Extension: one more run of the local chain of region %d (%s).",
+                extendable[0],
+                _describe_failed_regions(target, extendable[:1], config),
+            )
+            target.extend_local_chain(extendable[0])
+            continue
         if failed:
             reviews.append(_describe_failed_regions(target, failed, config))
         if reviews:
