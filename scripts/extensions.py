@@ -9,21 +9,25 @@ nothing. Otherwise (TEC-142 comments of 2026-12-03 on the extensions), with
 L = ``config.convergence_max_error`` and the upper error bounds,
 
 1. if sigma_F with unlimited draws and local-chain steps exceeds
-   ``config.extension_main_margin`` L at some quantile, only more main-chain
-   sampling can help: stop for review without extending anything. Otherwise,
-   while the bridge of a small region fails, extend its local chain by one run
+   ``config.extension_main_margin`` L at some quantile, the target needs more
+   main-chain sampling, or a larger accepted error. So that the review can
+   choose, the steps below are still done with L raised to the smallest limit
+   that would pass here; then the target stops for review. But if it is at
+   least ``config.local_chain_max_error_factor`` L, stop for review without
+   extending anything;
+2. while the bridge of a small region fails, extend its local chain by one run
    and re-bridge it: a longer chain has the distinct positions to fit more
    Gaussians, which a region of a complicated shape needs. Stop for review
    once every region whose bridge fails is at
    ``config.extension_max_local_steps`` (or its chain was declared converged);
-2. while sigma_F with unlimited draws but the current local chains exceeds
+3. while sigma_F with unlimited draws but the current local chains exceeds
    ``config.extension_local_margin`` L somewhere, extend by one run the local
    chain of the small region with the largest local-chain-reducible term at
    the worst quantile, then re-bridge it; a region at
    ``config.extension_max_local_steps`` is passed over for the others that
    need steps, and the target stops for review once none is left (see
    `_choose_local_region()`);
-3. then, region by region, give the region with the largest draw term at the
+4. then, region by region, give the region with the largest draw term at the
    worst quantile enough draws to bring that term, as a standard deviation,
    down to the larger of half the next-largest region's draw term and the
    level at which the quantile passes (stop for review beyond
@@ -283,7 +287,7 @@ def _may_extend(target, region, config):
     )
 
 
-def _choose_local_region(target, config):
+def _choose_local_region(target, limit, config):
     """
     Return the small region whose local chain to extend next, and for what.
 
@@ -298,8 +302,10 @@ def _choose_local_region(target, config):
     Args:
         target(Target):    The target, bridged and with its budget.
 
-        config:    The command line configuration (``convergence_max_error``,
-            ``extension_local_margin`` and ``extension_max_local_steps``).
+        limit(float):    The largest acceptable sigma_F.
+
+        config:    The command line configuration (``extension_local_margin``
+            and ``extension_max_local_steps``).
 
     Returns:
         (int, QuantileBudget) or None:    The region and the quantile it is
@@ -307,7 +313,7 @@ def _choose_local_region(target, config):
         extended.
     """
 
-    limit = config.extension_local_margin * config.convergence_max_error
+    limit *= config.extension_local_margin
     for row in sorted(
         target.budget, key=lambda row: row.error_unlimited_draws, reverse=True
     ):
@@ -344,11 +350,8 @@ def _describe_stuck_region(target, row, config):
         and target.get_local_steps(region) >= config.extension_max_local_steps
     }
     if not capped:
-        return "review: local chains declared converged"
-    return (
-        f"review: local chain of region {max(capped, key=capped.get)} at its "
-        "cap"
-    )
+        return "local chains declared converged"
+    return f"local chain of region {max(capped, key=capped.get)} at its cap"
 
 
 def _describe_failed_regions(target, failed, config):
@@ -365,18 +368,18 @@ def _describe_failed_regions(target, failed, config):
     )
 
 
-def _get_draw_batches(target, row, config):
+def _get_draw_batches(target, row, limit, config):
     """
     Return the region to give draws to at a quantile, and its new batches.
 
     The region with the largest draw term gets enough draws (the term falls
     as 1/N) to bring it, as a standard deviation, down to the larger of
     `_draw_term_fraction` times the next-largest region's and the level at
-    which the quantile reaches sigma_F = L; with nothing to aim at, it would
-    need unlimited draws. A request beyond ``config.extension_max_draws`` is
-    cut to the cap if the term would then be below the next-largest region's
-    (the turn passes on), and is returned as it is otherwise (TEC-142 comment
-    of 2026-12-03 on the cap).
+    which the quantile reaches sigma_F = ``limit``; with nothing to aim at, it
+    would need unlimited draws. A request beyond
+    ``config.extension_max_draws`` is cut to the cap if the term would then be
+    below the next-largest region's (the turn passes on), and is returned as it
+    is otherwise (TEC-142 comment of 2026-12-03 on the cap).
     """
 
     draws = sorted(
@@ -387,7 +390,7 @@ def _get_draw_batches(target, row, config):
     next_largest = draws[1][0] if len(draws) > 1 else 0.0
     goal = max(
         _draw_term_fraction**2 * next_largest,
-        config.convergence_max_error**2 - (row.error_upper**2 - largest),
+        limit**2 - (row.error_upper**2 - largest),
     )
     batches = target.get_draw_batches(region)
     cap = config.extension_max_draws // config.bridge_draws
@@ -401,80 +404,143 @@ def _get_draw_batches(target, row, config):
     return region, request
 
 
-def extend_target(target, config):
+def _check_main_chain(target, config):
     """
-    Extend a target's samples until it converges or needs a review.
+    Return if a target needs more main-chain sampling, and what to aim for.
 
     Args:
         target(Target):    The target, bridged and with its budget.
 
         config:    The command line configuration (``convergence_max_error``,
-            ``bridge_draws`` and the ``extension_*`` options).
+            ``extension_main_margin`` and ``local_chain_max_error_factor``).
+
+    Returns:
+        (str or None, float or None):    What the review is for if more
+        main-chain sampling is needed, and the largest sigma_F the extensions
+        should reach: ``config.convergence_max_error``, or if that needs more
+        main-chain sampling, the smallest limit that does not. None if that is
+        so large that nothing should be extended.
+    """
+
+    limit = config.convergence_max_error
+    worst = _worst(target.budget, "error_unlimited")
+    if worst.error_unlimited <= config.extension_main_margin * limit:
+        return None, limit
+    return (
+        f"main-chain sampling ({worst.quantity} {worst.level:g} quantile: "
+        f"{worst.error_unlimited:.4f} with unlimited draws and local-chain "
+        "steps)",
+        (
+            worst.error_unlimited / config.extension_main_margin
+            if worst.error_unlimited
+            < config.local_chain_max_error_factor * limit
+            else None
+        ),
+    )
+
+
+def _extend_once(target, failed, limit, config):
+    """
+    Extend a target's samples by one local-chain run or addition of draws.
+
+    Args:
+        target(Target):    The target, bridged and with its budget.
+
+        failed([int]):    The regions whose bridge failed, all small.
+
+        limit(float):    The largest sigma_F to reach.
+
+        config:    The command line configuration.
+
+    Returns:
+        str or None:    Why nothing could be extended, None if it was.
+    """
+
+    if failed:
+        extendable = [
+            region for region in failed if _may_extend(target, region, config)
+        ]
+        if not extendable:
+            return _describe_failed_regions(target, failed, config)
+        _logger.info(
+            "Extension: one more run of the local chain of region %d (%s).",
+            extendable[0],
+            _describe_failed_regions(target, extendable[:1], config),
+        )
+        target.extend_local_chain(extendable[0])
+        return None
+    worst = _worst(target.budget, "error_unlimited_draws")
+    if worst.error_unlimited_draws > config.extension_local_margin * limit:
+        choice = _choose_local_region(target, limit, config)
+        if choice is None:
+            return _describe_stuck_region(target, worst, config)
+        region, worst = choice
+        _logger.info(
+            "Extension: one more run of the local chain of region %d "
+            "(%s %g quantile, %.4f with unlimited draws).",
+            region,
+            worst.quantity,
+            worst.level,
+            worst.error_unlimited_draws,
+        )
+        target.extend_local_chain(region)
+        return None
+    worst = _worst(target.budget, "error_upper")
+    region, batches = _get_draw_batches(target, worst, limit, config)
+    if batches * config.bridge_draws > config.extension_max_draws:
+        return f"draws of region {region} beyond the cap"
+    _logger.info(
+        "Extension: region %d to %d batches of draws (%s %g quantile, "
+        "%.4f with the upper error bounds).",
+        region,
+        batches,
+        worst.quantity,
+        worst.level,
+        worst.error_upper,
+    )
+    target.add_draws(region, batches)
+    return None
+
+
+def extend_target(target, config):
+    """
+    Extend a target's samples until it converges or needs a review.
+
+    A target that needs more main-chain sampling is still extended if its
+    errors are not too large (see `_check_main_chain()`), so that its review
+    can choose between that and accepting a larger error.
+
+    Args:
+        target(Target):    The target, bridged and with its budget.
+
+        config:    The command line configuration (``convergence_max_error``,
+            ``bridge_draws``, ``local_chain_max_error_factor`` and the
+            ``extension_*`` options).
 
     Returns:
         str:    Why it stopped: "converged", or what the review is for.
     """
 
-    limit = config.convergence_max_error
     while True:
         failed = target.get_failed_regions()
         if any(target.is_large(region) for region in failed):
             return "review: " + _describe_failed_regions(target, failed, config)
         if not failed and all(row.converged for row in target.budget):
             return "converged"
-        worst = _worst(target.budget, "error_unlimited")
-        reviews = []
-        if worst.error_unlimited > config.extension_main_margin * limit:
-            reviews.append(
-                f"main-chain sampling ({worst.quantity} "
-                f"{worst.level:g} quantile: {worst.error_unlimited:.4f} with "
-                "unlimited draws and local-chain steps)"
+        review, limit = _check_main_chain(target, config)
+        if limit is None:
+            stuck = (
+                _describe_failed_regions(target, failed, config)
+                if failed
+                else None
             )
-        extendable = [
-            region for region in failed if _may_extend(target, region, config)
-        ]
-        if extendable and not reviews:
-            _logger.info(
-                "Extension: one more run of the local chain of region %d (%s).",
-                extendable[0],
-                _describe_failed_regions(target, extendable[:1], config),
-            )
-            target.extend_local_chain(extendable[0])
-            continue
-        if failed:
-            reviews.append(_describe_failed_regions(target, failed, config))
-        if reviews:
-            return "review: " + "; ".join(reviews)
-        worst = _worst(target.budget, "error_unlimited_draws")
-        if worst.error_unlimited_draws > config.extension_local_margin * limit:
-            choice = _choose_local_region(target, config)
-            if choice is None:
-                return _describe_stuck_region(target, worst, config)
-            region, worst = choice
-            _logger.info(
-                "Extension: one more run of the local chain of region %d "
-                "(%s %g quantile, %.4f with unlimited draws).",
-                region,
-                worst.quantity,
-                worst.level,
-                worst.error_unlimited_draws,
-            )
-            target.extend_local_chain(region)
-            continue
-        worst = _worst(target.budget, "error_upper")
-        region, batches = _get_draw_batches(target, worst, config)
-        if batches * config.bridge_draws > config.extension_max_draws:
-            return f"review: draws of region {region} beyond the cap"
-        _logger.info(
-            "Extension: region %d to %d batches of draws (%s %g quantile, "
-            "%.4f with the upper error bounds).",
-            region,
-            batches,
-            worst.quantity,
-            worst.level,
-            worst.error_upper,
-        )
-        target.add_draws(region, batches)
+        elif not failed and all(row.error <= limit for row in target.budget):
+            stuck = None
+        else:
+            stuck = _extend_once(target, failed, limit, config)
+            if stuck is None:
+                continue
+        return "review: " + "; ".join(filter(None, (review, stuck)))
 
 
 def weigh_large_regions(main_chain, rule, convergence, config):

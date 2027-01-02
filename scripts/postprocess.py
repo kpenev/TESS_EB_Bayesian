@@ -201,7 +201,9 @@ def parse_command_line(args=None):
         "that only more main-chain sampling can reduce are below this times "
         "--convergence-max-error at every quantile, from the large groups "
         "alone. Otherwise the target needs main-chain sampling first, which "
-        "would change the groups. Above 1.",
+        "would change the groups. The same limit decides if local chains and "
+        "draws are still extended for a target that needs more main-chain "
+        "sampling, so its review can accept a larger error instead. Above 1.",
     )
     parser.add_argument(
         "--leak-percentile",

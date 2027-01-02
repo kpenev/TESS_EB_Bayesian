@@ -27,6 +27,7 @@ _config = SimpleNamespace(
     extension_max_draws=50000,
     extension_max_local_steps=20000,
     local_chain_run_steps=5000,
+    local_chain_max_error_factor=2.0,
     bridge_min_useful_draws=10,
 )
 
@@ -193,20 +194,58 @@ def main():
     # 0.9 L is 8.1.
     results = [
         _check(
-            "main-chain part too large",
-            _MockTarget(_model(7.0, 1.0, (5.0, 1.0, 0.5))),
+            "main-chain part far too large: nothing is extended",
+            _MockTarget(_model(41.0, 12.0, (5.0, 1.0, 0.5))),
             "review: main-chain sampling",
             lambda actions: not actions,
         ),
         _check(
-            "main-chain part too large, a small region's bridge failed",
+            "main-chain part far too large, a small region's bridge failed",
             _MockTarget(
-                _model(7.0, 1.0, (5.0, 1.0, 0.5)), failed={"small": numpy.inf}
+                _model(41.0, 1.0, (5.0, 1.0, 0.5)), failed={"small": numpy.inf}
             ),
-            "review: main-chain sampling (x 0.5 quantile: 0.0084 with "
+            "review: main-chain sampling (x 0.5 quantile: 0.0202 with "
             "unlimited draws and local-chain steps); bridge failed: region "
             "small has",
             lambda actions: not actions,
+        ),
+        _check(
+            "main-chain part too large, the rest already small enough",
+            _MockTarget(_model(9.0, 1.0, (1.0, 1.0, 0.5))),
+            "review: main-chain sampling (x 0.5 quantile: 0.0095 with "
+            "unlimited draws and local-chain steps)",
+            lambda actions: not actions,
+        ),
+        _check(
+            "main-chain part too large, the rest is still extended",
+            # The limit becomes 9 / 0.64 = 14.1, with 0.81 x 14.1 = 11.4 for
+            # the main and local chains: 6 x 5000 / steps <= 2.4.
+            _MockTarget(
+                _model(9.0, 6.0, (8.0, 1.0, 0.5)),
+            ),
+            "review: main-chain sampling (x 0.5 quantile: 0.0095 with "
+            "unlimited draws and local-chain steps)",
+            lambda actions: actions[:2]
+            == [("local", "small", steps) for steps in (10000, 15000)]
+            and [action[:2] for action in actions[2:]] == [("draws", "large")],
+        ),
+        _check(
+            "main-chain part too large, a local chain at its cap",
+            _MockTarget(_model(9.0, 200.0, (1.0, 1.0, 0.5))),
+            "review: main-chain sampling (x 0.5 quantile: 0.0095 with "
+            "unlimited draws and local-chain steps); local chain of region "
+            "small at its cap",
+            lambda actions: actions[-1] == ("local", "small", 20000),
+        ),
+        _check(
+            "main-chain part too large, a small region's bridge recovers",
+            _MockTarget(
+                _model(9.0, 1.0, (3.0, 1.0, 0.5)), failed={"small": 15000}
+            ),
+            "review: main-chain sampling (x 0.5 quantile: 0.0095 with "
+            "unlimited draws and local-chain steps)",
+            lambda actions: actions
+            == [("local", "small", steps) for steps in (10000, 15000)],
         ),
         _check(
             "converged except for a small region's bridge, which always fails",
